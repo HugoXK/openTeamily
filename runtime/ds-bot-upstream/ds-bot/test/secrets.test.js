@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,7 +10,7 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import { createRuntime } from '../index.js'
 import { install as installDiagnostics } from '../src/host/diagnostics.js'
 import { inject as hostInject, name as hostName } from '../src/host/entry.js'
-import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME } from '../src/host/secrets.js'
+import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -22,6 +23,16 @@ test('names are normalized, then checked', () => {
   assert.equal(normalizeName('$env:DSH_SECRET_X1'), 'X1')
   assert.ok(SECRET_NAME.test('GITHUB_TOKEN'))
   for (const bad of ['', '1ABC', '_X', 'A'.repeat(65), 'A B', 'Ä']) assert.ok(!SECRET_NAME.test(bad), bad)
+})
+
+test('secret variable references stay case-sensitive by default and fold for PowerShell or Windows', () => {
+  const key = 'DSH_SECRET_API_KEY'
+  assert.equal(secretKeyReferenced('echo $DSH_SECRET_API_KEY', key), true)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key), false)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key), false)
+  assert.equal(secretKeyReferenced('echo xDSH_SECRET_API_KEY', key, { caseInsensitive: true }), false)
 })
 
 test('scope is every Bot or a list', () => {
@@ -182,7 +193,7 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
 
   // Every Bot (own chat or group Session) gets the variable; other Sessions do not.
   assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(bench.env('not-a-bot'), {})
   const live = bench.contributors.filter(entry => entry.live)
   assert.equal(live.length, 1)
@@ -198,6 +209,32 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
   assert.ok(!listed.text.includes(value))
 })
 
+test('shell commands receive only the secret variables they explicitly reference', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const one = fresh()
+  const two = fresh()
+  await bench.call('secret-set', { name: 'ONE_KEY', value: one, scope: 'all' })
+  await bench.call('secret-set', { name: 'TWO_KEY', value: two, scope: 'all' })
+
+  assert.deepEqual(bench.env('b2', 'ls'), {})
+  assert.deepEqual(bench.env('b2', 'npm install'), {})
+  for (const command of [
+    'echo $DSH_SECRET_ONE_KEY',
+    'echo ${DSH_SECRET_ONE_KEY}',
+    'echo %DSH_SECRET_ONE_KEY%',
+    'echo $env:DSH_SECRET_ONE_KEY',
+    'echo DSH_SECRET_ONE_KEY',
+    'echo pre$DSH_SECRET_ONE_KEY-post',
+  ]) {
+    assert.deepEqual(bench.env('b2', command), { DSH_SECRET_ONE_KEY: one }, command)
+  }
+  assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_ONE_KEY $DSH_SECRET_TWO_KEY'), {
+    DSH_SECRET_ONE_KEY: one,
+    DSH_SECRET_TWO_KEY: two,
+  })
+})
+
 test('a Bot outside the scope gets an allow card, and allowing resolves it', async (t) => {
   const bench = start()
   t.after(bench.stop)
@@ -205,7 +242,10 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   await bench.tool('request_secret', { name: 'DEMO_TOKEN', purpose: '测试' }, 'b2')
   let [request] = (await bench.view()).secretRequests.b2
   assert.equal((await bench.call('secret-set', { requestId: request.id, value, scope: 'bot' })).value.scope.join(), 'b2')
-  assert.deepEqual(bench.env('c3'), {})
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
+  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('c3'), {})
+  assert.deepEqual(rt.secretEnvForSession('not-a-bot'), {})
 
   // Coder asks too, while a second Writer card would be superseded by the first answer.
   const asked = await bench.tool('request_secret', { name: 'DEMO_TOKEN', purpose: 'build' }, 'c3')
@@ -218,7 +258,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   const allowed = await bench.call('secret-allow', { requestId: request.id })
   assert.deepEqual(allowed.value.scope, ['b2', 'c3'])
   assert.equal((await bench.view()).secretRequests.c3[0].status, 'allowed')
-  assert.deepEqual(bench.env('c3'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.match(bench.delivered.at(-1).text, /^\[Secret card\]\nThe user let you use DEMO_TOKEN\./)
 
   // Settings: narrow the scope, which turns a new card back into an allow card.
@@ -235,7 +275,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   // Replacing the value keeps the scope; the old value is no longer injected.
   const next = fresh()
   await bench.call('secret-set', { name: 'demo_token', value: next })
-  assert.deepEqual(bench.env('c3'), { DSH_SECRET_DEMO_TOKEN: next })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: next })
   assert.equal((await bench.view()).secrets[0].scope, 'all')
 
   // Deleting turns a waiting allow card into a fill card and drops the variable.
@@ -339,8 +379,7 @@ test('tool results and model requests lose the values', async (t) => {
   const plain = { isError: false, value: 'nothing here' }
   assert.equal(await execute({}, async () => plain), plain)
 
-  // The usage meter registers after the secrets listener.
-  const stream = bench.listeners['llm/stream'].at(-2)
+  const stream = bench.listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))
   const passed = []
   const next = () => { passed.push(true); return (async function* () {})() }
   const options = {
@@ -365,7 +404,7 @@ function redactRequest(bench, messages, system) {
   const options = { provider: 'p', model: 'm', messages, system }
   let sent = options
   const before = bench.streamed.length
-  bench.listeners['llm/stream'].at(-2)(options, () => (async function* () {})())
+  bench.listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))(options, () => (async function* () {})())
   if (bench.streamed.length > before) sent = bench.streamed.at(-1)
   return sent
 }
@@ -525,9 +564,9 @@ test('a restarted host resolves its team Sessions and their keys before the firs
   t.after(bench.stop)
   // apply() has just returned: no endpoint or tool has run yet, but a restored
   // Session's first shell call already resolves its Bot and its variables.
-  assert.deepEqual(bench.env('b2'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('elsewhere'), {})
+  assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('elsewhere', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
 })
 
 test('a secrets file that cannot be read blocks every write instead of being overwritten', async (t) => {
@@ -538,6 +577,7 @@ test('a secrets file that cannot be read blocks every write instead of being ove
   const bench = start({ home })
   t.after(bench.stop)
   const file = join(home, 'secrets.json')
+  assert.deepEqual(rt.secretEnvForSession('b2'), {})
   const denied = await bench.call('secret-set', { name: 'TEST_TOKEN', value: '12345678' })
   assert.equal(denied.ok, false)
   assert.match(denied.error.message, /secrets\.json could not be read \(EISDIR\)\. DS Bot does not change it/)
@@ -546,6 +586,32 @@ test('a secrets file that cannot be read blocks every write instead of being ove
   rmSync(file, { recursive: true })
   const saved = await bench.call('secret-set', { name: 'TEST_TOKEN', value: '12345678' })
   assert.equal(saved.ok, true, JSON.stringify(saved.error))
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_TEST_TOKEN: '12345678' })
+})
+
+test('secretEnvForSession returns empty when the encrypted store is locked and resolves once unlocked', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-locked-'))
+  const value = fresh()
+  const passphrase = `pass-${fresh()}`
+  const first = start({ home })
+  const saved = await first.call('secret-set', { name: 'LOCKED_TOKEN', value, scope: ['b2'] })
+  assert.equal(saved.ok, true, JSON.stringify(saved.error))
+  const encrypted = await first.call('secret-encrypt', { passphrase })
+  assert.equal(encrypted.ok, true, JSON.stringify(encrypted.error))
+  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_LOCKED_TOKEN: value })
+  await first.ctx.dispose()
+
+  const second = start({ home })
+  t.after(second.stop)
+  await rt.loadSecrets()
+  assert.equal((await second.call('secret-store', {})).value.locked, true)
+  assert.deepEqual(rt.secretEnvForSession('b2'), {})
+  assert.deepEqual(rt.secretEnvForSession('g-b2'), {})
+
+  const unlocked = await second.call('secret-unlock', { passphrase })
+  assert.equal(unlocked.ok, true, JSON.stringify(unlocked.error))
+  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_LOCKED_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('c3'), {})
 })
 
 test('a secrets file that is not JSON is kept aside, and the store goes on', async (t) => {
@@ -628,7 +694,7 @@ test('real Cordis ShellEnvRegistry resolves secrets after restart and reload acr
     rmSync(dshHome, { recursive: true, force: true })
   })
 
-  const collect = agent => ctx.shellEnv.collect({ agent, arguments: { command: 'env' } })
+  const collect = agent => ctx.shellEnv.collect({ agent, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_CODER_KEY' } })
   const checkAll = () => {
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_API_KEY, apiKey)
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_CODER_KEY, undefined)
@@ -695,7 +761,7 @@ test('read-only host with secrets loaded before store.load does not touch files 
   assert.equal(statSync(secPath).mode & 0o777, modeBefore)
 
   // Calling collect before explicit rt.load() must load state & resolve secrets without modifying secrets.json mode.
-  const first = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const first = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(first.DSH_SECRET_API_KEY, v1)
   await rt.load()
   assert.equal(statSync(secPath).mode & 0o777, modeBefore)
@@ -711,10 +777,10 @@ test('read-only host with secrets loaded before store.load does not touch files 
       { name: 'NEW_KEY', value: extra, purpose: 'n', scope: 'all', requestedBy: null, createdAt: 2, updatedAt: 2 },
     ],
   }))
-  const second = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const second = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(second.DSH_SECRET_API_KEY, v2)
   await new Promise(resolve => setImmediate(resolve))
-  const third = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const third = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(third.DSH_SECRET_NEW_KEY, extra)
 
   // Corrupt secrets file under read-only must not create .broken-* files on disk.
@@ -722,4 +788,133 @@ test('read-only host with secrets loaded before store.load does not touch files 
   await rt.refresh()
   const broken = readdirSync(team).filter(name => name.startsWith('secrets.json.broken-'))
   assert.deepEqual(broken, [])
+})
+
+test('multiline secrets normalize line endings, preserve internal lines into subprocess env, and reject null bytes', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const line1 = `-----BEGIN TEST KEY-${fresh()}-----`
+  const line2 = `  body-${fresh()}`
+  const line3 = `-----END TEST KEY-----`
+  const expected = `${line1}\n${line2}\n${line3}`
+  const crlfRaw = `\r\n${line1}\r\n${line2}\r${line3}\r\n\r\n`
+
+  const badNull = await bench.call('secret-set', { name: 'BAD_KEY', value: `${line1}\0${line2}` })
+  assert.equal(badNull.ok, false)
+  assert.match(badNull.error.message, /null bytes/)
+
+  const saved = await bench.call('secret-set', { name: 'MULTI_KEY', purpose: 'multiline cert', value: crlfRaw, scope: 'all' })
+  assert.equal(saved.ok, true, JSON.stringify(saved.error))
+  const stored = JSON.parse(readFileSync(join(bench.home, 'secrets.json'), 'utf8')).secrets[0]
+  assert.equal(stored.value, expected)
+
+  const env = bench.env('b2', 'printf "%s" "$DSH_SECRET_MULTI_KEY"')
+  assert.equal(env.DSH_SECRET_MULTI_KEY, expected)
+
+  // Real subprocess contract: Node/OS environment passing preserves every line intact.
+  const child = spawnSync(process.execPath, ['-e', 'process.stdout.write(process.env.DSH_SECRET_MULTI_KEY ?? "")'], {
+    env: { ...process.env, ...env },
+    encoding: 'utf8',
+  })
+  assert.equal(child.status, 0, child.stderr)
+  assert.equal(child.stdout, expected)
+
+  const team = await bench.view()
+  assert.ok(!JSON.stringify(team).includes(line1))
+  assert.ok(!JSON.stringify(team).includes(line2))
+})
+
+test('multiline redaction covers LF, CRLF, JSON-escaped, URL-encoded, and space-folded shell output', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const line1 = `header-${fresh()}`
+  const line2 = `  indented-${fresh()}`
+  const line3 = `footer-${fresh()}`
+  const lf = `${line1}\n${line2}\n${line3}`
+  const crlf = `${line1}\r\n${line2}\r\n${line3}`
+  const spaced = `${line1} ${line2} ${line3}`
+  const collapsed = `${line1} ${line2.trim()} ${line3}`
+
+  await bench.call('secret-set', { name: 'PEM_BLOCK', value: crlf })
+
+  const legacyA = `a-${fresh()}`
+  const legacyB = `b-${fresh()}`
+  const legacyCrlf = `${legacyA}\r\n${legacyB}`
+  const legacyLf = `${legacyA}\n${legacyB}`
+  const redact = redactor([{ name: 'PEM_BLOCK', value: lf }, { name: 'LEGACY_CRLF', value: legacyCrlf }])
+  assert.equal(redact(`out:\n${lf}\nend`), 'out:\n[secret:PEM_BLOCK]\nend')
+  assert.equal(redact(`out:\r\n${crlf}\r\nend`), 'out:\r\n[secret:PEM_BLOCK]\r\nend')
+  assert.equal(redact(`legacy:\r\n${legacyCrlf}\nand\n${legacyLf}`), 'legacy:\r\n[secret:LEGACY_CRLF]\nand\n[secret:LEGACY_CRLF]')
+  assert.equal(redact(JSON.stringify({ key: lf })), '{"key":"[secret:PEM_BLOCK]"}')
+  assert.equal(redact(JSON.stringify({ key: crlf })), '{"key":"[secret:PEM_BLOCK]"}')
+  assert.equal(redact(`url?k=${encodeUrlComponent(lf)}&ok=1`), 'url?k=[secret:PEM_BLOCK]&ok=1')
+  assert.equal(redact(`url?k=${encodeUrlComponent(crlf)}&ok=1`), 'url?k=[secret:PEM_BLOCK]&ok=1')
+  assert.equal(redact(`echo ${spaced}`), 'echo [secret:PEM_BLOCK]')
+  assert.equal(redact(`unquoted ${collapsed}`), 'unquoted [secret:PEM_BLOCK]')
+
+  // A short multiline value (including a legacy 8-char CRLF value whose LF form is 7 chars)
+  // still obeys Unicode word boundaries and does not fold into ordinary text.
+  const shortRedact = redactor([
+    { name: 'TINY', value: '12\n34' },
+    { name: 'LEGACY_SHORT', value: '123\r\n456' },
+  ])
+  assert.equal(shortRedact('code 12\n34 done'), 'code [secret:TINY] done')
+  assert.equal(shortRedact('code 12\r\n34 done'), 'code [secret:TINY] done')
+  assert.equal(shortRedact('x12\n34y'), 'x12\n34y')
+  assert.equal(shortRedact('12 34'), '12 34')
+  assert.equal(shortRedact('abc123\n456def'), 'abc123\n456def')
+  assert.equal(shortRedact(' 123\n456 '), ' [secret:LEGACY_SHORT] ')
+  assert.equal(shortRedact('\u{10400}12\n34'), '\u{10400}12\n34')
+  assert.equal(shortRedact('12\n34\u{1D7CF}'), '12\n34\u{1D7CF}')
+  assert.equal(shortRedact('😀12\n34😀'), '😀[secret:TINY]😀')
+
+  // Exact raw values win over synthetic space-folded forms from an earlier multiline secret.
+  const partA = `alpha-${fresh()}`
+  const partB = `beta-${fresh()}`
+  const priorityRedact = redactor([
+    { name: 'MULTI', value: `${partA}\n${partB}` },
+    { name: 'EXACT', value: `${partA} ${partB}` },
+  ])
+  assert.equal(priorityRedact(`exact=${partA} ${partB}; multi=${partA}\n${partB}`), 'exact=[secret:EXACT]; multi=[secret:MULTI]')
+
+  // Host pipeline redacts CRLF and collapsed output on both tools/execute and llm/stream.
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const toolRes = await execute({}, async () => ({
+    isError: false,
+    value: { stdout: { text: `win=${crlf}\nbash=${collapsed}\n` } },
+    content: [{ type: 'text', text: crlf }],
+  }))
+  assert.equal(toolRes.value.stdout.text, 'win=[secret:PEM_BLOCK]\nbash=[secret:PEM_BLOCK]\n')
+  assert.equal(toolRes.content[0].text, '[secret:PEM_BLOCK]')
+
+  const sent = redactRequest(bench, [{ role: 'user', content: [{ type: 'text', text: `pasted:\r\n${crlf}` }] }], `sys ${collapsed}`)
+  assert.equal(sent.messages[0].content[0].text, 'pasted:\r\n[secret:PEM_BLOCK]')
+  assert.equal(sent.system, 'sys [secret:PEM_BLOCK]')
+})
+
+test('redactor handles large multiline secrets past V8 RegExp size limits without throwing or crashing', () => {
+  // Single legal ~14 KiB indented multiline JSON whose URL-encoded CRLF form exceeds 32,767 chars.
+  const makeLargeJson = (seed) => {
+    const rows = Array.from({ length: 180 }, (_, i) => ({ k: `${seed}/${i}`, v: `a:b=c&d?e#${i}` }))
+    return JSON.stringify({ items: rows }, null, 4)
+  }
+  const big = makeLargeJson('one')
+  const bigCrlf = big.replace(/\n/g, '\r\n')
+  const bigUrlCrlf = encodeUrlComponent(bigCrlf)
+  assert.ok(big.length <= 16384, `big fixture should fit MAX_VALUE (${big.length})`)
+  assert.ok(bigUrlCrlf.length > 32768, `URL-encoded CRLF should exceed V8 32 KiB RegExp atom limit (${bigUrlCrlf.length})`)
+
+  const unrelated = fresh()
+  const singleHuge = redactor([{ name: 'BIG_JSON', value: big }, { name: 'SHORT_TOK', value: unrelated }])
+  assert.equal(singleHuge(`tok=${unrelated}`), 'tok=[secret:SHORT_TOK]')
+  assert.equal(singleHuge(`raw=${big}`), 'raw=[secret:BIG_JSON]')
+  assert.equal(singleHuge(`crlf=${bigCrlf}`), 'crlf=[secret:BIG_JSON]')
+  assert.equal(singleHuge(`url=${bigUrlCrlf}`), 'url=[secret:BIG_JSON]')
+
+  // 30 large (~14 KiB) multiline JSON secrets must build and run without V8 RegExp limits or crashes.
+  const many = Array.from({ length: 30 }, (_, i) => ({ name: `KEY_${i}`, value: makeLargeJson(`k${i}`) }))
+  const manyRedact = redactor(many)
+  const clean = 'nothing secret in this log line'
+  assert.equal(manyRedact(clean), clean)
+  assert.equal(manyRedact(`hit ${many[17].value.replace(/\n/g, '\r\n')} ok`), 'hit [secret:KEY_17] ok')
 })

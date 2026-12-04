@@ -16,7 +16,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   module, exports: module.exports, URL, URLSearchParams, setTimeout, clearTimeout,
   require: (name) => {
     const platform = {
-      react: { createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx }, useContext: ctx => ctx.value, useId: () => 'dv-id', useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),  createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }), useState: initial => [initial, () => {}], useEffect: fn => { effects.push(fn) }, useRef: current => ({ current }), useLayoutEffect: () => {}, useMemo: make => make(), useCallback: fn => fn, Fragment: 'fragment' },
+      react: { Component: class {}, createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx }, useContext: ctx => ctx.value, useId: () => 'dv-id', useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),  createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }), useState: initial => [initial, () => {}], useEffect: fn => { effects.push(fn) }, useRef: current => ({ current }), useLayoutEffect: () => {}, useMemo: make => make(), useCallback: fn => fn, Fragment: 'fragment' },
       'react-dom': { createPortal: node => node },
       '@deepseek-ai/dsh-client-ui-primitives': { MarkdownText: () => null },
     }
@@ -89,6 +89,25 @@ test('a missing View or navigation face keeps the ordinary Bot header', () => {
     assert.equal(pill.props['aria-label'], 'View conversation details')
   }
   assert.equal(header({}).children[0].props['aria-label'], 'View conversation details')
+})
+
+test('stock DSH offers earlier messages only after a clean recovery', () => {
+  const oldBot = { id: 'a', name: 'Chief', sessionId: 'latest', parts: ['a', 'clean'], cleanParts: ['a'] }
+  const room = { id: 'room-old', name: 'Team', members: [], sessionId: 'room-clean', ownParts: ['room-old'], cleanParts: ['other-member', 'room-old'] }
+  const indexed = {
+    ...roster,
+    byId: { a: oldBot, clean: oldBot, latest: oldBot, task: oldBot },
+    roomsById: { 'room-old': room, 'room-clean': room },
+  }
+  const history = (sessionId, more = {}, actions = { earlier() {} }) => header(actions, {
+    sessionId, useRoster: hook(indexed), showCleanHistory: true, ...more,
+  }).children[1]
+  assert.equal(history('clean').props.sessionId, 'clean')
+  assert.equal(history('room-clean').props.sessionId, 'room-clean')
+  for (const id of ['a', 'latest', 'task', 'room-old', 'not-a-bot']) assert.equal(history(id), null)
+  assert.equal(history('clean', { showCleanHistory: false }), null)
+  assert.equal(history('clean', {}, {}), null)
+  assert.equal(history('clean', { useRoster: hook(roster) }), null)
 })
 
 test('the replacement header shares DSH\'s store and navigation injection without declaring its children again', () => {
@@ -290,4 +309,29 @@ test('a group chat header mounts the approval bar in the top island and answers 
     ['answerApproval', 'ap-task', 'allow'],
     ['answerApproval', 'ap-task', 'reject'],
   ])
+
+  // A foreground model-review request has no task id. It stays visible both without
+  // background work and alongside the active-task deck, without appearing in both.
+  taskWork.approvals = [
+    { id: 'ap-front', botId: 'a', sessionId: 'a', tool: 'bash', reason: 'Run check', answerable: true, at: 200 },
+    { id: 'ap-group', botId: 'a', sessionId: 'g', roomId: 'r1', tool: 'bash', reason: 'Group action', answerable: true, at: 210 },
+  ]
+  const foregroundOnly = renderBot({ approvalOpen: 'a' })
+  const foregroundPanels = findAll(foregroundOnly, node => node.props?.className === 'bt-apv-panel')
+  assert.equal(foregroundPanels.length, 1)
+  assert.equal(findAll(foregroundPanels[0], node => node.props?.className === 'bt-mw-card').length, 1, 'the group request stays out of the direct chat')
+  const foregroundButtons = findAll(foregroundPanels[0], node => node.type === 'button')
+  assert.ok(foregroundButtons.some(btn => (btn.children ?? []).join('') === 'Allow once'))
+
+  groupRoster.byId.a.tasks = [{ id: 'k_1', sessionId: 'task-a', title: 'Deploy check', status: 'running' }]
+  taskWork.approvals.push({ id: 'ap-task', botId: 'a', taskId: 'k_1', taskTitle: 'Deploy check', tool: 'bash', answerable: true, at: 100 })
+  const withBackground = renderBot({ approvalOpen: 'a' })
+  assert.equal(findAll(withBackground, node => node.props?.className === 'bt-apv-bar').length, 1)
+  const withBackgroundPanels = findAll(withBackground, node => node.props?.className === 'bt-apv-panel')
+  assert.equal(withBackgroundPanels.length, 1)
+  const labels = findAll(withBackgroundPanels[0], node => node.type === 'button').map(btn => (btn.children ?? []).join(''))
+  assert.ok(labels.includes('Allow once'))
+  assert.ok(labels.includes('Reject'))
+  const taskCards = findAll(withBackground, node => node.props?.className === 'bt-task-focus-card')
+  assert.ok(taskCards.every(card => !JSON.stringify(card).includes('ap-front')), 'the foreground request is not duplicated in the task deck')
 })

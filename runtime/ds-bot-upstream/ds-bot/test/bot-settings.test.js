@@ -5,7 +5,10 @@ import { test } from 'node:test'
 import { build } from 'esbuild'
 
 const { outputFiles } = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/bot-settings.js', import.meta.url))],
+  stdin: {
+    contents: "export * from './src/client/bot-settings.js'; export { applyFolderOp } from './src/client/folder-menu.js'; export { registerShape } from './src/client/themes.js'",
+    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+  },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
@@ -17,10 +20,10 @@ const react = {
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
-  module, exports: module.exports,
+  module, exports: module.exports, setTimeout, clearTimeout,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { BotSettingsForm, InlineText } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -34,6 +37,41 @@ function settings(bot, { main = false, rooms = [] } = {}) {
   return walk(BotSettingsForm({ bot, roster, actions: {}, run: fn => fn }))
 }
 const bot = { id: 'b', name: 'Writer', role: 'Writer', instructions: '', capabilities: [] }
+
+test('the primary Main Bot keeps its name and avatar editing controls', () => {
+  const writes = []
+  const chief = { ...bot, id: 'chief', name: 'Chief' }
+  const roster = { mainBotId: chief.id, mainBotIds: [chief.id], rooms: [], models: [] }
+  const actions = { updateBot: (id, patch) => writes.push([id, patch]) }
+  const nodes = walk(BotSettingsForm({ bot: chief, roster, actions, run: value => value }))
+  nodes.find(node => node.type === InlineText && node.props.label === 'Name').props.onSave('Captain')
+  assert.equal(nodes.some(node => node.props?.['aria-label'] === 'Edit Bot avatar'), true)
+  assert.equal(JSON.stringify(writes), JSON.stringify([['chief', { name: 'Captain' }]]))
+  assert.equal(roster.mainBotId, chief.id)
+})
+
+test('group photo reset and removal only clear the group avatar', () => {
+  const writes = []
+  const actions = { updateRoom: (id, patch) => writes.push([id, patch]) }
+  const room = { id: 'room', avatar: { image: 'data:image/png;base64,AA==' } }
+  const nodes = walk(AvatarEditor({ room, actions, run: value => value, onClose() {} }))
+  assert.equal(nodes.filter(node => node.props?.role === 'tab').length, 2)
+  nodes.find(node => node.props?.className === 'bt-avedit-tab bt-avedit-reset').props.onClick()
+  nodes.find(node => node.props?.children?.includes('Remove photo')).props.onClick()
+  assert.equal(JSON.stringify(writes), JSON.stringify([['room', { avatar: null }], ['room', { avatar: null }]]))
+})
+
+test('the group library selection writes an image without Bot-only fields', () => {
+  const real = react.useState
+  let first = true
+  react.useState = initial => [first ? (first = false, 'library') : initial, () => {}]
+  const writes = []
+  try {
+    const nodes = walk(AvatarEditor({ room: { id: 'room' }, actions: { updateRoom: (id, patch) => writes.push([id, patch]) }, run: value => value, onClose() {} }))
+    nodes.find(node => node.props?.onPick).props.onPick({ image: 'data:image/png;base64,AA==' })
+    assert.equal(JSON.stringify(writes), JSON.stringify([['room', { avatar: { image: 'data:image/png;base64,AA==' } }]]))
+  } finally { react.useState = real }
+})
 
 test('the Private switch is enabled only for a state the host accepts', () => {
   const noFolder = settings(bot).find(node => node.props?.label === 'Private')
@@ -60,6 +98,124 @@ test('a private Bot can always turn privacy off, and cannot become Main or be du
   assert.equal(privacy.props.disabled, false)
   assert.equal(tree.find(node => node.props?.label === 'Main Bot').props.disabled, true)
   assert.equal(tree.some(node => node.props?.onClick && node.props.className === 'bt-set-row bt-bs-row' && JSON.stringify(node).includes('Duplicate')), false)
+})
+
+test('RunModeCard combines Engine and Model into one card without prose hints', () => {
+  const tree = settings(bot)
+  const runCard = tree.find(node => typeof node.type === 'function' && node.type.name === 'RunModeCard')
+  assert.ok(runCard, 'BotSettingsForm mounts RunModeCard')
+  const rendered = walk(runCard.type(runCard.props))
+  const text = JSON.stringify(rendered)
+  assert.match(text, /Engine/)
+  assert.match(text, /Built-in engine/)
+  assert.match(text, /Switch/)
+  assert.match(text, /Model/)
+  assert.doesNotMatch(text, /Answers with a model served by DS Bot/)
+  assert.doesNotMatch(text, /Answers through this CLI/)
+})
+
+test('working folder uses a fixed-height staged multi-select picker without layout-shifting chips', async () => {
+  const saved = []
+  const actions = { updateBot: (id, patch) => { saved.push([id, patch]); return true } }
+  const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false }
+  const tree = walk(BotSettingsForm({ bot: { ...bot, workDir: '/work', extraDirs: ['/site', '/api'] }, roster, actions, run: fn => fn }))
+  const picker = tree.find(node => node.props?.workDir === '/work' && typeof node.props.onChange === 'function')
+  assert.ok(picker, 'BotSettingsForm renders unified WorkingFolders picker')
+  assert.equal(picker.props.multiple, true)
+
+  const rows = walk(picker.type(picker.props))
+  // No chip list rendered underneath the trigger so toggling folders never shifts surrounding rows.
+  assert.equal(rows.some(node => node.props?.className === 'bt-folder-chips'), false)
+  const menu = rows.find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+  assert.ok(menu, 'WorkingFolders wires FolderMenu with atomic onCommit')
+
+  // Verify applyFolderOp semantics for staged multi-select (Team workspace toggle, add, promote, collapse).
+  const plain = value => JSON.parse(JSON.stringify(value))
+  let sel = { workDir: '', extraDirs: [] }
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/web', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/web'] }, 'adding a folder while on Team workspace keeps Team workspace selected')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: [] }, 'unchecking Team workspace promotes the first extra folder')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: ['/team'] }, 'checking Team workspace on a Bot with an explicit primary adds Team workspace as an extra without changing workDir')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: [] }, 'unchecking Team workspace when it is an extra removes it without changing workDir')
+  sel = applyFolderOp(sel, { type: 'addMany', paths: ['/team', '/api', '/docs', '/web'], teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: ['/team', '/api', '/docs'] }, 'addMany keeps explicit primary workDir intact when Team workspace is included')
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/web', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/api', '/docs'] }, 'unchecking explicit primary when Team workspace is next promotes Team workspace back to default')
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/team', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/api', extraDirs: ['/docs'] })
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/api', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/docs', extraDirs: [] })
+  sel = applyFolderOp(sel, { type: 'collapseSingle', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/docs', extraDirs: [] })
+  sel = applyFolderOp(sel, { type: 'pickSingle', path: '/team', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: [] })
+  // Group mode (`teamPath: ''`) still toggles "Each Bot's own folder" by switching primary to ''.
+  assert.deepEqual(plain(applyFolderOp({ workDir: '/web', extraDirs: [] }, { type: 'toggleDefault', teamPath: '' })), { workDir: '', extraDirs: ['/web'] })
+
+  await Promise.all([
+    menu.props.onCommit({ workDir: '/work', extraDirs: ['/api', '/docs'] }),
+    menu.props.onCommit({ workDir: '/solo', extraDirs: [] }),
+  ])
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
+    ['b', { workDir: '/work', extraDirs: ['/api', '/docs'] }],
+    ['b', { workDir: '/solo', extraDirs: [] }],
+  ])
+
+  // Optimistic updates serialize commits, roll back on false/rejection, and clear when server state arrives early.
+  const cells = []
+  let slot = 0
+  const realHooks = { useState: react.useState, useRef: react.useRef }
+  react.useState = initial => { const mine = slot++; cells[mine] ??= { value: typeof initial === 'function' ? initial() : initial }; return [cells[mine].value, next => { cells[mine].value = typeof next === 'function' ? next(cells[mine].value) : next }] }
+  react.useRef = initial => { const mine = slot++; cells[mine] ??= { value: { current: initial } }; return cells[mine].value }
+  try {
+    const writes = []
+    let releaseFirst
+    const onChange = (next) => {
+      writes.push({ workDir: next.workDir, extraDirs: [...next.extraDirs] })
+      if (writes.length === 1) return new Promise((resolve) => { releaseFirst = () => resolve(false) })
+      return Promise.resolve(true)
+    }
+    const renderPicker = (workDir, extraDirs = []) => {
+      slot = 0
+      return walk(picker.type({ workDir, extraDirs, multiple: true, actions: {}, run: fn => fn, onChange }))
+    }
+    const menu1 = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    const p1 = menu1.props.onCommit({ workDir: '/bad', extraDirs: [] })
+    const p2 = menu1.props.onCommit({ workDir: '/good', extraDirs: ['/api'] })
+    const duringFlight = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    assert.equal(duringFlight.props.value, '/good')
+    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.extraDirs)), ['/api'])
+    await Promise.resolve()
+    // Simulate SSE delivering normalized server state while commit is still in flight.
+    renderPicker('/good', ['/api'])
+    releaseFirst()
+    assert.equal(await p1, false)
+    assert.equal(await p2, true)
+    // Optimistic state cleared cleanly so subsequent server changes are never masked.
+    const afterExternal = renderPicker('/other', []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    assert.equal(afterExternal.props.value, '/other')
+    assert.deepEqual(JSON.parse(JSON.stringify(afterExternal.props.extraDirs)), [])
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
+      { workDir: '/bad', extraDirs: [] },
+      { workDir: '/good', extraDirs: ['/api'] },
+    ])
+  } finally {
+    Object.assign(react, realHooks)
+  }
+
+  // A Bot with extra folders clears them before it becomes private.
+  const privacy = tree.find(node => node.props?.label === 'Private')
+  assert.equal(privacy.props.disabled, true)
+  assert.equal(privacy.props.hint, 'Remove its extra folders first.')
+  // A local agent Bot also uses multi-select WorkingFolders.
+  const local = settings({ ...bot, workDir: '/work', engine: 'local-codex', extraDirs: ['/site'] })
+  assert.equal(local.some(node => node.props?.workDir === '/work' && node.props?.multiple === true), true)
+  // A private Bot stays single-select.
+  const closed = settings({ ...bot, workDir: '/work', private: true })
+  assert.equal(closed.some(node => node.props?.workDir === '/work' && node.props?.multiple === false), true)
 })
 
 // One InlineText with working state, so a test can type into it, press keys and blur it.
@@ -127,4 +283,41 @@ test('a field takes its class from the page it sits in, and defaults to the Sett
   assert.equal(InlineText({ label: 'Label', value: '' }).props.className, 'bt-bs-input')
   assert.equal(InlineText({ label: 'Instructions', value: '', multiline: true }).props.className, 'bt-bs-input bt-bs-area')
   assert.equal(InlineText({ label: 'Label', value: '', className: 'bt-drawer-role-input' }).props.className, 'bt-drawer-role-input')
+})
+
+test('CharacterGrid stays a flat 20-button grid for legacy and aliased Bot shapes', () => {
+  // Legacy render-only shapes do not append an extra 21st button to the picker.
+  for (const legacy of ['ring', 'gem', 'magnet']) {
+    const grid = walk(CharacterGrid({ look: { shape: legacy, color: 'blue' }, onShape() {}, onColor() {} }))
+    const buttons = grid.filter(node => node.props?.className === 'bt-shape')
+    assert.equal(buttons.length, 20, `${legacy} should not add a 21st picker button`)
+    assert.equal(grid.some(node => node.props?.className === 'bt-shape-row'), false)
+    assert.equal(buttons.some(node => node.props['aria-pressed']), false)
+  }
+  // Aliased shapes resolve through AvatarEditor and highlight their active target button.
+  const editorNodes = walk(AvatarEditor({ bot: { id: 'old', name: 'Old', avatar: { shape: 'wave' }, color: 'red' }, actions: {}, run: v => v, onClose() {} }))
+  const gridEl = editorNodes.find(node => node.type === CharacterGrid)
+  assert.equal(gridEl.props.look.shape, 'octopus')
+  const buttons = walk(CharacterGrid(gridEl.props)).filter(node => node.props?.className === 'bt-shape')
+  assert.equal(buttons.length, 20)
+  const pressed = buttons.filter(node => node.props['aria-pressed'])
+  assert.equal(pressed.length, 1)
+  assert.equal(pressed[0].props['aria-label'], 'Octopus')
+
+  // Plugin-registered shapes overriding a retired legacy id still appear in the picker,
+  // and disappear again when unregistered.
+  const unregisterRing = registerShape('ring', {
+    label: 'Custom Ring',
+    body: paint => `<circle cx="50" cy="50" r="36" fill="${paint}"/>`,
+    eyes: { at: [[40, 45], [60, 45]] },
+  })
+  try {
+    const withCustom = walk(CharacterGrid({ look: { shape: 'ring', color: 'blue' }, onShape() {}, onColor() {} })).filter(node => node.props?.className === 'bt-shape')
+    assert.equal(withCustom.length, 21)
+    assert.equal(withCustom.some(node => node.props['aria-label'] === 'Custom Ring' && node.props['aria-pressed']), true)
+  } finally {
+    unregisterRing()
+  }
+  const afterUnregister = walk(CharacterGrid({ look: { shape: 'ring', color: 'blue' }, onShape() {}, onColor() {} })).filter(node => node.props?.className === 'bt-shape')
+  assert.equal(afterUnregister.length, 20)
 })
