@@ -7,6 +7,7 @@ import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightI
 import { SPRING_TAP, spring, useMorph } from './motion.js'
 import { sendsOnEnter } from './enter-key.js'
 import { relativeShort } from './text.js'
+import { AppAccessCard, ToolApprovalCard } from './approval-card.js'
 import { hostText, mdLabels, t } from './i18n.js'
 
 // -------------------------------------------------------------------------
@@ -249,20 +250,9 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
   const setDraftFor = (key, updater) => setDrafts(prev => ({ ...prev, [key]: typeof updater === 'function' ? updater(prev[key] ?? '') : updater }))
   const approvalItem = item.kind === 'approval' ? item.approvalItem : null
   const isApproval = approvalItem !== null
+  const readOnly = Boolean(roster?.readOnly)
   const taskActive = task !== undefined && isActiveTask(task)
   const panelSubject = room?.sessionId ?? room?.id ?? bot?.sessionId ?? bot?.id ?? targetId
-
-  const answerApproval = (choice) => {
-    if (busy || !approvalItem) return
-    setBusy(true)
-    setError('')
-    const promise = approvalItem.kind === 'computer-app'
-      ? actions.computerAppAnswer(approvalItem.ask.id, choice)
-      : actions.answerApproval(approvalItem.approval.id, choice)
-    void Promise.resolve(promise)
-      .catch(err => setError(hostText(err?.message ?? String(err))))
-      .finally(() => setBusy(false))
-  }
 
   const stopFocusedTask = () => {
     if (busy || !task || !ownerBot) return
@@ -320,19 +310,12 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
                 h('button', { type: 'button', className: 'bt-task-arrow', title: t('Next item'), 'aria-label': t('Next item'), onClick: () => step(1) }, h(ChevronRightIcon)))
             : null),
 
+        // A waiting approval is the one approval card, not a task summary.
         isApproval && approvalItem.kind === 'computer-app'
-          ? h('div', { className: 'bt-btask-title' }, t('Allow {name} to use {app}?', { name: ownerBot?.name ?? t('a Bot'), app: approvalItem.ask.appName }))
-          : h('div', { className: 'bt-btask-title' }, item.title),
-
-        isApproval && approvalItem.kind === 'tool'
-          ? h(Fragment, null,
-              approvalItem.approval.reason ? h('div', { className: 'bt-btask-reason' }, approvalItem.approval.reason) : null,
-              approvalItem.approval.detail?.code
-                ? h('div', { className: 'bt-btask-cmd' },
-                    approvalItem.approval.tool ? h('span', { className: 'bt-btask-cmd-tool' }, approvalItem.approval.tool) : null,
-                    h('code', { className: 'bt-btask-cmd-code', title: approvalItem.approval.detail.code }, approvalItem.approval.detail.code))
-                : null)
-          : null,
+          ? h(AppAccessCard, { key: itemKey, ask: approvalItem.ask, botName: ownerBot?.name, actions, readOnly, as: 'div', wrap: false, className: 'bt-approval-fill bt-approval-flat' })
+          : isApproval
+            ? h(ToolApprovalCard, { key: itemKey, approval: approvalItem.approval, actions, readOnly, title: item.title, className: 'bt-approval-fill bt-approval-flat' })
+            : h('div', { className: 'bt-btask-title' }, item.title),
 
         !isApproval && task
           ? h(Fragment, null,
@@ -377,18 +360,9 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
             h('span', { className: 'bt-task-foot-go', 'aria-hidden': true }, h(ChevronRightIcon)))
         : h('span'),
       h('span', { className: 'bt-goal-facts' },
-        isApproval && approvalItem.kind === 'computer-app'
-          ? h(Fragment, null,
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('deny') }, t('Deny')),
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('once') }, t('This time')),
-              h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy, onClick: () => answerApproval('always') }, t('Always')))
-          : isApproval
-            ? h(Fragment, null,
-                h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('reject') }, t('Reject')),
-                h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy, onClick: () => answerApproval('allow') }, t('Allow once')))
-            : taskActive
-              ? h('button', { type: 'button', className: 'bt-btask-btn is-danger', disabled: busy, onClick: stopFocusedTask }, t('Stop'))
-              : null)))
+        taskActive && !isApproval
+          ? h('button', { type: 'button', className: 'bt-btask-btn is-danger', disabled: busy, onClick: stopFocusedTask }, t('Stop'))
+          : null)))
 }
 
 // Right-panel read-only task transcript viewer (reuses BotPanel).
@@ -406,6 +380,8 @@ export function TaskReaderView({ bot, task, actions }) {
   const actionsRef = useRef(actions)
   actionsRef.current = actions
   const reqGenRef = useRef(0)
+  const inFlightRef = useRef(false)
+  const pendingReloadRef = useRef(false)
   const mountedRef = useRef(true)
   const botId = bot?.id
   const taskId = task?.id
@@ -416,25 +392,50 @@ export function TaskReaderView({ bot, task, actions }) {
     return () => { mountedRef.current = false }
   }, [])
 
-  const loadLatest = useCallback(async (quiet = false, gen = reqGenRef.current) => {
+  const loadLatest = useCallback(async (quiet = false, gen = reqGenRef.current, { force = false } = {}) => {
     const readTask = actionsRef.current?.readTask
     if (!botId || !taskId || typeof readTask !== 'function') return
+    if (quiet && inFlightRef.current) {
+      if (force) pendingReloadRef.current = true
+      return
+    }
+    inFlightRef.current = true
     if (!quiet) setLoading(true)
     try {
-      const next = await readTask(botId, taskId, undefined, showSteps)
-      if (!mountedRef.current || gen !== reqGenRef.current) return
-      setPage(next)
-      setError('')
-    } catch (err) {
-      if (!mountedRef.current || gen !== reqGenRef.current) return
-      setError(hostText(err?.message ?? String(err)))
+      let keepGoing = true
+      let isQuiet = quiet
+      while (keepGoing) {
+        keepGoing = false
+        try {
+          const next = await readTask(botId, taskId, undefined, showSteps)
+          if (!mountedRef.current || gen !== reqGenRef.current) return
+          setPage(next)
+          setError('')
+        } catch (err) {
+          if (!mountedRef.current || gen !== reqGenRef.current) return
+          setError(hostText(err?.message ?? String(err)))
+        }
+        if (mountedRef.current && !isQuiet && gen === reqGenRef.current) {
+          setLoading(false)
+          isQuiet = true
+        }
+        if (mountedRef.current && gen === reqGenRef.current && pendingReloadRef.current) {
+          pendingReloadRef.current = false
+          keepGoing = true
+        }
+      }
     } finally {
-      if (mountedRef.current && !quiet && gen === reqGenRef.current) setLoading(false)
+      if (gen === reqGenRef.current) {
+        inFlightRef.current = false
+        if (mountedRef.current && !quiet) setLoading(false)
+      }
     }
   }, [botId, taskId, showSteps])
 
   useEffect(() => {
     reqGenRef.current += 1
+    inFlightRef.current = false
+    pendingReloadRef.current = false
     const gen = reqGenRef.current
     setOlder([])
     setOlderCursor({ active: false, cursor: null })
@@ -446,12 +447,26 @@ export function TaskReaderView({ bot, task, actions }) {
   useEffect(() => {
     if (active) {
       wasActiveRef.current = true
-      const timer = setInterval(() => { void loadLatest(true, reqGenRef.current) }, 2500)
-      return () => clearInterval(timer)
+      let timer = 0
+      const start = () => {
+        clearInterval(timer)
+        if (typeof document !== 'undefined' && document.hidden) return
+        timer = setInterval(() => { void loadLatest(true, reqGenRef.current) }, 2500)
+      }
+      const onVisibility = () => {
+        if (document.hidden) { clearInterval(timer); timer = 0 }
+        else { void loadLatest(true, reqGenRef.current, { force: true }); start() }
+      }
+      start()
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+      return () => {
+        clearInterval(timer)
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+      }
     }
     if (wasActiveRef.current) {
       wasActiveRef.current = false
-      void loadLatest(true, reqGenRef.current)
+      void loadLatest(true, reqGenRef.current, { force: true })
     }
     return undefined
   }, [active, loadLatest])
@@ -480,7 +495,7 @@ export function TaskReaderView({ bot, task, actions }) {
     if (stopping || !botId || !taskId) return
     setStopping(true)
     void Promise.resolve(actionsRef.current?.stopTask?.(botId, taskId))
-      .then(() => loadLatest(true, reqGenRef.current))
+      .then(() => loadLatest(true, reqGenRef.current, { force: true }))
       .catch((err) => { if (mountedRef.current) setError(hostText(err?.message ?? String(err))) })
       .finally(() => { if (mountedRef.current) setStopping(false) })
   }
@@ -550,9 +565,16 @@ export function TaskReaderView({ bot, task, actions }) {
                     h('span', { className: 'bt-tread-step-name' }, tool.label || tool.name || 'tool'))))
               }
               if (entry.kind === 'bot') {
+                const taskSessionId = entry.sessionId ?? page?.sessionId ?? task.sessionId ?? bot.sessionId
                 return entry.text
                   ? h('div', { key, className: 'bt-tread-row is-bot' },
-                      h('div', { className: 'bt-tread-bot' }, h(MarkdownText, { text: entry.text, labels: mdLabels(), variant: 'compact' })))
+                      h('div', { className: 'bt-tread-bot' }, h(MarkdownText, {
+                        text: entry.text,
+                        labels: mdLabels(),
+                        variant: 'compact',
+                        ...(taskSessionId ? { sessionId: taskSessionId } : {}),
+                        ...(bot.id ? { botId: bot.id } : {}),
+                      })))
                   : null
               }
               if (entry.text) {
@@ -691,12 +713,7 @@ export const TASKS_CSS = `
 .bt-task-arrow svg{width:12px;height:12px}
 
 .bt-btask-title{font-size:15px;line-height:21px;font-weight:600;letter-spacing:-.012em;color:var(--bt-ink);overflow-wrap:anywhere}
-.bt-btask-reason{font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 
-/* Clean inset monospace command strip (zero card-in-card clutter) */
-.bt-btask-cmd{display:flex;align-items:baseline;gap:8px;padding:8px 11px;border-radius:10px;background:var(--bt-island-well);border:.5px solid var(--bt-line);overflow-x:auto}
-.bt-btask-cmd-tool{flex:none;font-size:10.5px;line-height:16px;font-weight:600;letter-spacing:.02em;color:var(--bt-ink-3);font-family:var(--bt-mono);user-select:none}
-.bt-btask-cmd-code{flex:1 1 auto;min-width:0;font-size:12px;line-height:17px;color:var(--bt-ink);font-family:var(--bt-mono);white-space:pre-wrap;overflow-wrap:anywhere}
 
 .bt-btask-desc{font-size:13px;line-height:19px;color:var(--bt-ink-2);white-space:pre-wrap;overflow-wrap:anywhere}
 .bt-btask-err{font-size:12px;line-height:17px;color:var(--bt-danger);padding:7px 10px;border-radius:10px;background:var(--bt-danger-soft)}
