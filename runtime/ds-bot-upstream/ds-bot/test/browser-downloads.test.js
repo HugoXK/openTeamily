@@ -282,7 +282,11 @@ test('a click captures a download started asynchronously after 120 ms', async (t
   assert.match(result, /Downloaded "report.csv" to /)
   assert.deepEqual(await files(), ['report.csv'])
   assert.equal(await readFile(join(directory, 'report.csv'), 'utf8'), 'id,name\n1,fixture\n')
-  assert.deepEqual(actions, [{ kind: 'download', label: 'report.csv', origin: 'https://reports.example.test', host: 'reports.example.test' }])
+  assert.deepEqual(actions, [{
+    kind: 'download', label: 'report.csv', origin: 'https://reports.example.test', host: 'reports.example.test',
+    sourceUrl: 'https://reports.example.test/report.csv', sourceOrigin: 'https://reports.example.test',
+    sourceHost: 'reports.example.test', sourceProtocol: 'https:', directory, evidenceComplete: true,
+  }])
   assert.equal(incoming.canceled, 0)
 })
 
@@ -368,11 +372,33 @@ test('a click with no download returns after the download grace, not the action 
 // named in the next snapshot, never silently dropped.
 test('a download that starts after the grace window is canceled and reported', async (t) => {
   const incoming = download()
+  const clicked = deferred()
   const { session, files } = await fixture(t, {
     downloadGraceMs: 100,
-    click: (page, later) => later(() => page.emit('download', incoming), 400),
+    click: (page, later) => {
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+      later(() => page.emit('download', incoming), 400)
+      clicked.resolve()
+    },
   })
-  await session.click('e1')
+  const running = session.click('e1')
+  running.catch(() => {})
+  try {
+    await clicked.promise
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(150)
+    await new Promise(resolve => setImmediate(resolve))
+    // The settle has used up the 100 ms grace; let the zero-delay wait finish
+    // before delivering the browser's download event.
+    t.mock.timers.tick(1)
+    assert.equal(await Promise.race([
+      running.then(() => true),
+      new Promise(resolve => setImmediate(resolve, false)),
+    ]), true, 'the action finished before the late download')
+    t.mock.timers.tick(249)
+  } finally {
+    t.mock.timers.reset()
+  }
   await incoming.whenCanceled
   const snapshot = await session.snapshotText()
   assert.match(snapshot, /Download "report.csv".*after.*action.*canceled/i)
@@ -562,16 +588,65 @@ test('user takeover during approval cancels the download before saving', async (
 
 test('closing a session releases its download wait and cancels later events', async (t) => {
   const clicked = deferred()
-  const { session, primary, files } = await fixture(t, { click: () => { clicked.resolve() } })
+  let clockStarted = false
+  const { session, context, primary, files } = await fixture(t, {
+    downloadGraceMs: 60_000,
+    click: () => {
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+      clockStarted = true
+      clicked.resolve()
+    },
+  })
   const running = session.click('e1')
-  await clicked.promise
-  await session.close()
-  const incoming = download()
-  primary.emit('download', incoming)
-  await running.catch(() => {})
-  assert.equal(incoming.saved, 0)
-  assert.equal(incoming.canceled, 1)
-  assert.deepEqual(await files(), [])
+  let outcome
+  // Cookie persistence can keep close() pending after the interrupted action rejects;
+  // attach the rejection handler before close starts or node:test reports it unhandled.
+  const finished = running.then(
+    () => { outcome = { state: 'resolved' } },
+    error => { outcome = { state: 'rejected', error } },
+  )
+  try {
+    await clicked.promise
+    await new Promise(resolve => setImmediate(resolve))
+    // The fixed post-click settle is 150 ms; past it, captureAction is inside the
+    // download wait whose timer close() must release.
+    t.mock.timers.tick(150)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(outcome, undefined, 'the click is inside its download wait before close')
+
+    // Closing pages would end the wait as a side effect; hold that teardown back so
+    // the assertion proves close() itself releases the batch first.
+    const closeContext = context.close
+    const contextCloseStarted = deferred()
+    const finishContextClose = deferred()
+    context.close = async () => {
+      contextCloseStarted.resolve()
+      await finishContextClose.promise
+      await closeContext()
+    }
+    const closing = session.close()
+    try {
+      await contextCloseStarted.promise
+      assert.equal(await Promise.race([
+        finished.then(() => true),
+        new Promise(resolve => setImmediate(resolve, false)),
+      ]), true, 'close released the download wait without advancing the clock or closing pages')
+      assert.equal(outcome?.state, 'rejected', 'the interrupted action cannot report a page snapshot')
+      assert.match(outcome.error.message, /browser session is closed/i)
+    } finally {
+      finishContextClose.resolve()
+    }
+    await closing
+
+    const incoming = download()
+    primary.emit('download', incoming)
+    await finished
+    assert.equal(incoming.saved, 0)
+    assert.equal(incoming.canceled, 1)
+    assert.deepEqual(await files(), [])
+  } finally {
+    if (clockStarted) t.mock.timers.reset()
+  }
 })
 
 
