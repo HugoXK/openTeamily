@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { browserAddress, createBotBrowsers, PREVIEW_SCRIPT, READ_PAGE_SCRIPT, serveBrowserReads } from '../src/client/bot-browsers.js'
+import { browserAddress, createBotBrowsers, PREVIEW_SCRIPT, serveBrowserReads } from '../src/client/bot-browsers.js'
+import { READ_PAGE_SCRIPT } from '../src/client/read-page.js'
 import { migrateStorage, STORAGE } from '../src/client/storage.js'
 
 function createSource(initial) {
@@ -367,7 +368,7 @@ test('serveBrowserReads answers a resend from the cache when the first submit fa
   const post = (endpoint, payload, signal) => {
     if (endpoint === 'browser-result') {
       results.push(payload)
-      if (offline) return Promise.reject(new Error('offline'))
+      if (offline) return Promise.reject(Object.assign(new Error('HTTP 503'), { code: 'HTTP_503' }))
       return Promise.resolve(true)
     }
     if (endpoint !== 'browser-wait') return Promise.resolve(true)
@@ -390,6 +391,79 @@ test('serveBrowserReads answers a resend from the cache when the first submit fa
   assert.deepEqual(results[1], results[0])
   assert.equal(results[1].ok, true)
   stop()
+})
+
+test('serveBrowserReads bounds a stalled poll and backs off before retrying', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const polls = []
+  const browsers = { pages: createSource(null), openPages: () => ({}) }
+  const stop = serveBrowserReads({
+    browsers, clientId: 'stalled',
+    post: (endpoint, payload, signal) => new Promise((resolve, reject) => {
+      polls.push(signal)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }),
+  })
+  t.after(stop)
+  t.mock.timers.tick(7_999)
+  assert.equal(polls[0].aborted, false)
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(polls[0].aborted, true)
+  t.mock.timers.tick(1_999)
+  assert.equal(polls.length, 1)
+  t.mock.timers.tick(1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(polls.length, 2)
+})
+
+test('serveBrowserReads backs off on update-lock 503 even when the open pages change', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pages = createSource({})
+  const calls = []
+  const locked = Object.assign(new Error('HTTP 503'), { code: 'HTTP_503' })
+  const stop = serveBrowserReads({
+    browsers: { pages, openPages: pages.getSnapshot }, clientId: 'locked',
+    post: async (endpoint, payload, signal) => {
+      calls.push(payload)
+      if (calls.length === 1) pages.set({ bot: { url: 'https://example.com/' } })
+      if (calls.length <= 2) throw locked
+      if (calls.length === 3) return { requests: [] }
+      return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    },
+  })
+  t.after(stop)
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  await flush()
+  t.mock.timers.tick(1_999)
+  assert.equal(calls.length, 1)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(calls.length, 2)
+  t.mock.timers.tick(3_999)
+  assert.equal(calls.length, 2)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(calls.length, 4)
+  assert.deepEqual(calls[2], { clientId: 'locked', open: { bot: { url: 'https://example.com/' } } })
+})
+
+test('stopping browser reads cancels an update-lock backoff without another poll', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let polls = 0
+  const stop = serveBrowserReads({
+    browsers: { pages: createSource({}), openPages: () => ({}) }, clientId: 'stopping',
+    post: async () => {
+      polls += 1
+      throw Object.assign(new Error('HTTP 503'), { code: 'HTTP_503' })
+    },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  stop()
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(30_000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(polls, 1)
 })
 
 test('browserAddress opens hosts over https, local addresses over http, and searches the rest', () => {
@@ -432,4 +506,107 @@ test('bt-browser-layer stays 0x0 and app-region-neutral so it never blocks windo
   await browsers.show(null)
   assert.equal(view.style.visibility, 'hidden')
   assert.equal(view.style.pointerEvents, 'none')
+})
+
+test('Classic browser stays excluded from openPages() and blank tabs do not eagerly spawn an about:blank guest', async () => {
+  const created = []
+  const placed = []
+  const doc = { body: { append() {} }, createElement: () => ({ style: {}, isConnected: true, append() {}, remove() {} }) }
+  const bridge = {
+    views: {
+      subscribe: () => () => {},
+      async sync(botId) {
+        return created.filter(c => c.botId === botId).map(c => ({
+          tabId: c.tabId, url: c.url || 'about:blank', title: '', live: true, loading: false,
+        }))
+      },
+      async create(botId, tabId, url) { created.push({ botId, tabId, url }); return tabId },
+      async place(tabId, rect, visible) { placed.push({ tabId, rect, visible }) },
+      async navigate() {},
+      async command() {},
+      async focus() {},
+      async read() {},
+      async close() {},
+    },
+  }
+  const browsers = createBotBrowsers({ bridge, createSource, storage: fakeDesktop().storage, document: doc })
+  const classicTab = browsers.openTab('classic')
+  // Hiding / measuring a blank tab with box=null must NOT eagerly create a white about:blank guest.
+  await browsers.show(classicTab, null)
+  assert.equal(created.length, 0, 'blank tab with box=null must not eagerly spawn WebContentsView')
+  assert.equal(browsers.pages.getSnapshot()[classicTab].url, '')
+
+  // Even after navigating Classic to a real URL, openPages() excludes 'classic' so serveBrowserReads never churns.
+  await browsers.navigate(classicTab, 'https://example.com')
+  assert.deepEqual(browsers.openPages(), {}, 'classic browser owner must never appear in Bot openPages()')
+
+  // Bot tab with real URL DOES appear in openPages(), while a blank Bot tab synced as about:blank normalizes to ''.
+  const botBlank = browsers.openTab('b1')
+  await browsers.show(botBlank, BOX)
+  assert.equal(browsers.pages.getSnapshot()[botBlank].url, '', 'about:blank from appView sync normalizes to empty string')
+  assert.deepEqual(browsers.openPages(), {})
+  browsers.dispose()
+})
+
+test('serveBrowserReads opens a requested URL through openUrl and answers once per request id', async () => {
+  const opened = []
+  const posted = []
+  const browsers = {
+    pages: createSource({}),
+    openPages: () => ({}),
+    openUrl: async (botId, url) => { opened.push([botId, url]); return true },
+    read: async () => { throw new Error('read must not run for an open request') },
+    noteRead() {},
+  }
+  let pollCount = 0
+  const post = async (endpoint, payload) => {
+    if (endpoint === 'browser-result') { posted.push(payload); return true }
+    pollCount += 1
+    if (pollCount === 1) {
+      return {
+        requests: [
+          { id: 'open-1', botId: 'bot-a', url: 'http://127.0.0.1:5173/demo', open: true },
+          { id: 'open-1', botId: 'bot-a', url: 'http://127.0.0.1:5173/demo', open: true },
+        ],
+      }
+    }
+    // Second poll: hold open so the test can stop cleanly.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return { requests: [] }
+  }
+  const stop = serveBrowserReads({ browsers, post, clientId: 'w-open', retryMs: 5 })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  stop()
+  const answers = posted.filter(p => p.id === 'open-1')
+  assert.deepEqual(opened, [['bot-a', 'http://127.0.0.1:5173/demo']], 'a resent open request must not open a second tab')
+  assert.equal(answers.length, 2, 'each delivery is answered (the first submit may be lost)')
+  assert.ok(answers.every(a => a.ok === true && a.opened === true))
+})
+
+test('serveBrowserReads reports an open refusal as an error result, not a silent success', async () => {
+  const posted = []
+  const browsers = {
+    pages: createSource({}),
+    openPages: () => ({}),
+    openUrl: async () => false,
+    read: async () => ({}),
+    noteRead() {},
+  }
+  let pollCount = 0
+  const post = async (endpoint, payload) => {
+    if (endpoint === 'browser-result') { posted.push(payload); return true }
+    pollCount += 1
+    if (pollCount === 1) return { requests: [{ id: 'open-2', botId: 'bot-x', url: 'https://example.com/', open: true }] }
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return { requests: [] }
+  }
+  const stop = serveBrowserReads({ browsers, post, clientId: 'w-open-refused', retryMs: 5 })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  stop()
+  const failed = posted.filter(p => p.id === 'open-2')
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].ok, false)
+  assert.match(String(failed[0].error), /no browser panel/i)
 })
