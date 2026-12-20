@@ -3,12 +3,15 @@
 // concise action cue telling the user where to click. Runs once automatically on first
 // open, can be replayed from About DS Bot, and every section has its own focused guide.
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useEscape } from './overlay-hooks.js'
+import { CloseIcon } from './icons.js'
+import { ESCAPE_PRIORITY, acquireInert, releaseInert, settingsOwnsKeyboard } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { isImeComposing } from './enter-key.js'
 import { t } from './i18n.js'
 import { ownedPopups } from './popup-ownership.js'
+import { STORAGE } from './storage.js'
 
-export const TOUR_SEEN_KEY = 'ds-bot:settings-tour-v1'
+export const TOUR_SEEN_KEY = STORAGE.settingsTour
 
 export function canAutoStartTour() {
   if (typeof window === 'undefined') return false
@@ -42,16 +45,15 @@ const SECTION_TOURS = {
     { target: 'motion', title: 'Motion', cue: 'Tune interface motion and Bot animation intensity here.' },
   ],
   models: [
-    { target: 'provider-list', title: 'Providers', cue: 'Click any provider row to expand it and enter your API key.' },
-    { target: 'provider-add', title: 'Add a provider', cue: 'Click here to add a custom OpenAI, Anthropic, or Gemini endpoint.' },
-    { target: 'provider-advanced', title: 'Advanced settings', cue: 'Click here to tune context windows, thinking levels, and model order.', optional: true },
+    { target: 'provider-list', title: 'Providers', cue: 'Click a provider to set its API key, endpoint, and models.' },
+    { target: 'provider-add', title: 'Add a provider', cue: 'Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.' },
   ],
   'bot-models': [
     { target: 'bm-list', title: 'Select Bots', cue: 'Check the Bots whose model you want to switch together.' },
     { target: 'bm-bar', title: 'Choose a model', cue: 'Click "Select all" or pick a model here to apply it in one click.' },
   ],
   'local-agents': [
-    { target: 'la-detected', title: 'Detected agents', cue: 'Click "Refresh" to scan local CLIs, or "Sign in" to copy the login command.' },
+    { target: 'la-detected', title: 'Detected agents', cue: 'Click "Refresh" to scan local CLIs, or "Sign in" to log in through the official page.' },
     { target: 'la-add', title: 'Custom agents', cue: 'Click "+ Add agent" to register an ACP-compatible command.' },
   ],
   'deepseek-services': [
@@ -75,8 +77,8 @@ const SECTION_TOURS = {
       cue: 'Click "+ New task" to pick a Bot, schedule, and prompt.',
       fallback: {
         target: 'open-plugins',
-        title: 'Turn on Automation tasks in DSH',
-        cue: 'Switch on Automation tasks on the Plugins page in Settings.',
+        title: 'Turn on scheduled tasks',
+        cue: 'Turn on scheduled tasks to run prompts automatically on a schedule.',
       },
     },
   ],
@@ -89,11 +91,11 @@ const SECTION_TOURS = {
   ],
   phone: [
     { target: 'phone-pair', title: 'Pair a phone', cue: 'Click "Turn on & pair" to show a one-time QR code, then scan it on your phone.' },
-    { target: 'phone-server', title: 'Server', cue: 'Click "Edit" here only if you host your own relay server.' },
+    { target: 'phone-server', title: 'Connection mode', cue: 'Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.' },
   ],
-  mcp: [
-    { target: 'mcp-switch', title: 'MCP access', cue: 'Turn on this switch so other local agents can reach your Bots.' },
-    { target: 'mcp-add', title: 'Add a client', cue: 'Enter a client name, click "Create token", then pick allowed Bots below.' },
+  api: [
+    { target: 'api-switch', title: 'Enable local API server', cue: 'Turn on this switch so other local agents can reach your Bots.' },
+    { target: 'api-add', title: 'Access tokens', cue: 'Click "New token", then choose the allowed targets and scopes before creating it.' },
   ],
   computer: [
     { target: 'comp-switch', title: 'Computer use', cue: 'Turn on this switch and grant system permissions when prompted.' },
@@ -116,7 +118,7 @@ const SECTION_TOURS = {
 
 export const hasSectionTour = page => Object.hasOwn(SECTION_TOURS, page)
 
-export function stepsForTour(mode, { hasProviders = true, hasAdvancedModels = false } = {}) {
+export function stepsForTour(mode, { hasProviders = true } = {}) {
   if (mode === 'full') {
     return [
       { page: 'overview', target: 'search', title: 'Search settings', cue: 'Click here to search any setting, Bot, or model.' },
@@ -128,8 +130,7 @@ export function stepsForTour(mode, { hasProviders = true, hasAdvancedModels = fa
       { page: 'appearance', target: 'theme-grid', title: 'Appearance', cue: 'Pick a theme, accent color, and layout here. Replay this guide anytime in About DS Bot.' },
     ]
   }
-  const steps = SECTION_TOURS[mode] ?? []
-  return steps.filter(step => !(step.optional && step.target === 'provider-advanced' && !hasAdvancedModels))
+  return SECTION_TOURS[mode] ?? []
 }
 
 const PAD = 6
@@ -166,12 +167,11 @@ function resolveStep(dialogEl, step) {
   return fallback ? { step: step.fallback, targetEl: fallback } : { step, targetEl: null }
 }
 
-export function measureSpotlight(dialogEl, targetKey) {
-  const el = findTourTarget(dialogEl, targetKey)
-  if (!el || typeof dialogEl.getBoundingClientRect !== 'function') return null
+export function measureSpotlightElement(dialogEl, el) {
+  if (!el || !dialogEl || typeof dialogEl.getBoundingClientRect !== 'function' || typeof el.getBoundingClientRect !== 'function') return null
   const dialogRect = dialogEl.getBoundingClientRect()
   const rect = el.getBoundingClientRect()
-  if (dialogRect.width <= 0 || dialogRect.height <= 0) return null
+  if (dialogRect.width <= 0 || dialogRect.height <= 0 || rect.width <= 0 || rect.height <= 0) return null
 
   let left = rect.left - dialogRect.left - PAD
   let top = rect.top - dialogRect.top - PAD
@@ -211,6 +211,10 @@ export function measureSpotlight(dialogEl, targetKey) {
   }
 }
 
+export function measureSpotlight(dialogEl, targetKey) {
+  return measureSpotlightElement(dialogEl, findTourTarget(dialogEl, targetKey))
+}
+
 export function placeCard(spot, cardW, cardH) {
   if (!spot) return null
   const { left, top, width, height, dialogW, dialogH } = spot
@@ -248,10 +252,10 @@ export function placeCard(spot, cardW, cardH) {
   return { left: Math.round(maxLeft), top: Math.round(maxTop) }
 }
 
-export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAdvancedModels, onNavigate, onDismiss }) {
+export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNavigate, onDismiss }) {
   const steps = useMemo(
-    () => (tour ? stepsForTour(tour.mode, { hasProviders, hasAdvancedModels }) : []),
-    [tour?.mode, hasProviders, hasAdvancedModels],
+    () => (tour ? stepsForTour(tour.mode, { hasProviders }) : []),
+    [tour?.mode, hasProviders],
   )
   const tourKey = tour ? `${tour.mode}:${tour.nonce}` : ''
   const [stepState, setStepState] = useState({ key: tourKey, index: 0 })
@@ -288,8 +292,8 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
     setStepState(prev => ({ key: tourKey, index: Math.max(0, (prev.key === tourKey ? prev.index : 0) - 1) }))
   }, [active, tourKey])
 
-  // Priority 1 catches Escape before SettingsDialog closes.
-  useEscape(dismiss, active, { priority: 1 })
+  // Tour sits above SettingsDialog (0) and below dialogs/sheets opened on top of Settings;
+  // the coach Dialog below registers its Escape at TOUR priority.
 
   useLayoutEffect(() => {
     if (!active) return undefined
@@ -298,30 +302,49 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
     const card = cardRef.current
     const layer = layerRef.current
     if (!doc?.body || !card || !layer) return undefined
-    const inert = new Map()
+    const held = new Set()
     let interactive = [card]
     let disposed = false
     const restore = () => {
-      for (const [element, previous] of inert) element.inert = previous
-      inert.clear()
+      for (const element of held) releaseInert(element)
+      held.clear()
     }
+    const externalModalOpen = () => !settingsOwnsKeyboard(dialog, doc)
     const allowed = element => interactive.some(root => root.contains(element))
     const sync = () => {
-      restore()
+      // Yield inertness and focus-trapping while a higher-layer modal (such as
+      // ShortcutsDialog, PresetConfigModal, or a DSH modal) is mounted above Settings.
+      if (externalModalOpen()) {
+        restore()
+        interactive = [card]
+        return
+      }
       const target = !step.page || step.page === currentPage ? resolveStep(dialog, step).targetEl : null
       interactive = [target, card].filter(Boolean)
       interactive.push(...ownedPopups(interactive))
       const roots = [layer, ...interactive]
+      const nextHeld = new Set()
       const isolate = element => {
         if (roots.includes(element)) return
         if (roots.some(root => element.contains(root))) {
           for (const child of element.children) isolate(child)
         } else {
-          inert.set(element, element.inert)
-          element.inert = true
+          nextHeld.add(element)
         }
       }
       isolate(doc.body)
+      for (const element of nextHeld) {
+        if (!held.has(element)) {
+          acquireInert(element)
+          held.add(element)
+        }
+      }
+      for (const element of held) {
+        if (!nextHeld.has(element)) {
+          releaseInert(element)
+          held.delete(element)
+        }
+      }
       if (!allowed(doc.activeElement)) card.focus({ preventScroll: true })
     }
     const onFocus = () => {
@@ -330,6 +353,7 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
     }
     const onTab = event => {
       if (event.key !== 'Tab') return
+      if (externalModalOpen()) return
       sync()
       const selector = 'button,input,select,textarea,a[href],[tabindex],[contenteditable],summary,audio[controls],video[controls]'
       const controls = interactive.flatMap(root => [root, ...root.querySelectorAll(selector)])
@@ -358,6 +382,8 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
     if (!active || typeof window === 'undefined') return undefined
     const onKeyDown = (event) => {
       if (event.defaultPrevented || isImeComposing(event) || event.metaKey || event.ctrlKey || event.altKey) return
+      const dialog = dialogRef?.current ?? layerRef.current?.closest?.('.bt-settings')
+      if (!settingsOwnsKeyboard(dialog, dialog?.ownerDocument)) return
       const tag = event.target?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return
       if (event.key === 'ArrowRight') { event.preventDefault(); next() }
@@ -365,7 +391,7 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [active, next, prev])
+  }, [active, next, prev, dialogRef])
 
   // Cross-page tour steps switch pages only when entering a step.
   useEffect(() => {
@@ -443,14 +469,17 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
     clipPath: `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${activeSpot.left}px ${activeSpot.top}px, ${activeSpot.left}px ${activeSpot.top + activeSpot.height}px, ${activeSpot.left + activeSpot.width}px ${activeSpot.top + activeSpot.height}px, ${activeSpot.left + activeSpot.width}px ${activeSpot.top}px, ${activeSpot.left}px ${activeSpot.top}px, 0 0)`,
   } : undefined
 
-  return h('div', {
-    ref: layerRef,
+  return h(Dialog, {
+    variant: 'coach',
+    local: true,
+    ariaModal: false,
+    dismiss: 'none',
+    escapePriority: ESCAPE_PRIORITY.TOUR,
+    dialogRef: layerRef,
+    label: t(shownStep.title),
+    onClose: dismiss,
     className: 'bt-tour-layer',
-    role: 'dialog',
-    'aria-modal': false,
-    'aria-label': t(shownStep.title),
-    'data-tour-mode': tour.mode,
-    'data-tour-step': shownStep.target,
+    dataAttrs: { 'data-tour-mode': tour.mode, 'data-tour-step': shownStep.target },
   },
   h('div', {
     className: activeSpot ? 'bt-tour-backdrop' : 'bt-tour-backdrop bt-tour-backdrop-dim',
@@ -471,7 +500,9 @@ export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAd
   },
   h('div', { className: 'bt-tour-head' },
     h('span', { className: 'bt-tour-title' }, t(shownStep.title)),
-    steps.length > 1 ? h('span', { className: 'bt-tour-count' }, `${index + 1} / ${steps.length}`) : null),
+    h('div', { className: 'bt-tour-head-end' },
+      steps.length > 1 ? h('span', { className: 'bt-tour-count' }, `${index + 1} / ${steps.length}`) : null,
+      h('button', { type: 'button', className: 'bt-tour-close', 'aria-label': t('Close'), title: t('Close'), onClick: dismiss }, h(CloseIcon)))),
   h('p', { className: 'bt-tour-cue' }, t(shownStep.cue)),
   h('div', { className: 'bt-tour-foot' },
     h('button', { type: 'button', className: 'bt-tour-skip', onClick: dismiss }, t('Skip')),

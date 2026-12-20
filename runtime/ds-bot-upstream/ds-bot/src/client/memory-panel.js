@@ -3,22 +3,25 @@
 // and "Ask or update", one model call that answers from the entries or changes them.
 // Modeled on ChatGPT's memory summary.
 import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import { useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { ArrowUpIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, DotsIcon, MemoryIcon, MoveIcon, PinIcon, TrashIcon } from './icons.js'
 import { dateLocale, hostText, t } from './i18n.js'
 import { summaryBlocks } from './text.js'
 import { stepMenuFocus, useLinger } from './motion.js'
+import { lruSet } from './memo.js'
 
 const POLL_MS = 1500
 const MENU_EXIT_MS = 120
 const MOVE_MENU_GAP = 12
+const MAX_COUNTS = 200
 
 // Entry counts per Bot or group, for the details pane; the dialog updates them as it loads.
-const counts = new Map()
+export const counts = new Map()
 const countListeners = new Set()
 function noteCount(id, count) {
   if (counts.get(id) === count) return
-  counts.set(id, count)
+  lruSet(counts, id, count, MAX_COUNTS)
   for (const listener of countListeners) listener()
 }
 
@@ -31,8 +34,7 @@ function useMenuDismiss(open, menuRef, triggerRef, close) {
       close()
     }
     const onKey = (event) => {
-      if (stepMenuFocus(menuRef.current, event, triggerRef.current)) return
-      if (event.key === 'Escape') { event.stopPropagation(); close(); triggerRef.current?.focus() }
+      stepMenuFocus(menuRef.current, event, triggerRef.current)
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey, true)
@@ -41,6 +43,7 @@ function useMenuDismiss(open, menuRef, triggerRef, close) {
       window.removeEventListener('keydown', onKey, true)
     }
   }, [open])
+  useEscape(() => { close(); triggerRef.current?.focus() }, open, { priority: ESCAPE_PRIORITY.MENU })
 }
 
 export function useMemoryCount(id, actions) {
@@ -347,7 +350,6 @@ export function MemoryDialog({ owner, actions, leaving = false }) {
   const inputRef = useRef(null)
   const now = useNow(30_000)
   const close = useCallback(() => actions.closeMemory(), [])
-  useEscape(close, !leaving)
   useMenuDismiss(menu, menuRef, dotsRef, () => setMenu(false))
   useMenuDismiss(moveOpen, moveRef, moveAnchor, () => setMoveOpen(false))
   useEffect(() => {
@@ -447,9 +449,16 @@ export function MemoryDialog({ owner, actions, leaving = false }) {
         : view.summary && view.fresh ? (when ? t('Updated {time}', { time: when }) : t('Updated just now'))
           : ''
   const busy = answer?.pending === true
-  return h('div', { className: 'bt-mem-layer', 'data-leaving': leaving || undefined },
-    h('div', { className: 'bt-scrim bt-mem-scrim', onMouseDown: close }),
-    h('div', { className: 'bt-mem', role: 'dialog', 'aria-modal': true, 'aria-label': t("{name}'s memory", { name: owner.name }) },
+  return h(Fragment, null,
+    h(Dialog, {
+      variant: 'console',
+      layer: 'CONSOLE_CHILD',
+      size: 'lg',
+      leaving,
+      label: t("{name}'s memory", { name: owner.name }),
+      onClose: close,
+      className: 'bt-mem',
+    },
       h('div', { className: 'bt-mem-head' },
         page === 'summary' ? null : h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back to the summary'), onClick: backToSummary }, h(ChevronLeftIcon)),
         h('h2', null, page === 'entries' ? t('All entries') : page === 'history' ? t('Change history') : t('Memory summary')),

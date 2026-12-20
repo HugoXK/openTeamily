@@ -4,9 +4,10 @@ import { MicIcon, CloseIcon } from './icons.js'
 import { BotMark, RoomAvatar } from './mark.js'
 import { speechApi, useDictation } from './composer.js'
 import { Shimmer } from './cells.js'
-import { useEscape } from './overlay-hooks.js'
-import { t } from './i18n.js'
-import { openCapture, preparationStep, speechCatalog, transcribeWave, turnDetector } from './speech.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
+import { hostText, t } from './i18n.js'
+import { openCapture, preparationStep, selectedSpeechProvider, speechCatalog, transcribeWave, turnDetector } from './speech.js'
 import { createSpeechPlayer, replyVoice, settleSpeech } from './speech-playback.js'
 
 // Voice chat: listen, send what the user said, read the Bot's answer aloud, listen
@@ -28,13 +29,13 @@ const CAPTURE_NOTES = { blocked: 'Microphone access is blocked', unavailable: 'V
 // submitting to a Session the pane left. `ctl` is the shared transcription
 // slot: the abort that pause/close/unmount sends lands on it, and only the
 // utterance that installed it may clear it.
-export async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail }) {
+export async function transcribeUtterance({ speech, catalog, capture, isCurrent, ctl, submit, resume, fail, allowDeepseekAsr }) {
   const controller = new AbortController()
   try {
     const wave = await capture.finish(catalog.maxDurationSeconds)
     if (!wave || !isCurrent() || controller.signal.aborted) { if (isCurrent()) resume(); return }
     ctl.current = controller
-    const text = await transcribeWave(speech, catalog, wave, controller.signal)
+    const text = await transcribeWave(speech, catalog, wave, controller.signal, { allowDeepseekAsr })
     if (!isCurrent() || controller.signal.aborted) return
     if (text) submit(text)
     else resume()
@@ -73,25 +74,38 @@ function useMicLevel(enabled, targetRef) {
     let audio = null
     let frame = 0
     let stopped = false
-    const write = (value) => { targetRef.current?.style.setProperty('--bt-level', String(value)) }
+    let lastLevel = ''
+    const write = (value) => {
+      const next = String(value)
+      if (next === lastLevel) return
+      lastLevel = next
+      targetRef.current?.style.setProperty('--bt-level', next)
+    }
     navigator.mediaDevices.getUserMedia({ audio: true }).then((media) => {
       if (stopped) { media.getTracks().forEach(track => track.stop()); return }
       stream = media
-      audio = new AudioContext()
-      const analyser = audio.createAnalyser()
-      analyser.fftSize = 256
-      audio.createMediaStreamSource(media).connect(analyser)
-      const data = new Uint8Array(analyser.frequencyBinCount)
-      let smooth = 0
-      const tick = () => {
-        analyser.getByteTimeDomainData(data)
-        let sum = 0
-        for (const value of data) sum += ((value - 128) / 128) ** 2
-        smooth = smooth * 0.8 + Math.min(1, Math.sqrt(sum / data.length) * 4) * 0.2
-        write(Math.round(smooth * 100) / 100)
-        frame = requestAnimationFrame(tick)
+      try {
+        audio = new AudioContext()
+        const analyser = audio.createAnalyser()
+        analyser.fftSize = 256
+        audio.createMediaStreamSource(media).connect(analyser)
+        const data = new Uint8Array(analyser.frequencyBinCount)
+        let smooth = 0
+        const tick = () => {
+          analyser.getByteTimeDomainData(data)
+          let sum = 0
+          for (const value of data) sum += ((value - 128) / 128) ** 2
+          smooth = smooth * 0.8 + Math.min(1, Math.sqrt(sum / data.length) * 4) * 0.2
+          write(Math.round(smooth * 100) / 100)
+          frame = requestAnimationFrame(tick)
+        }
+        tick()
+      } catch {
+        stream.getTracks().forEach(track => track.stop())
+        stream = null
+        void audio?.close().catch(() => {})
+        audio = null
       }
-      tick()
     }).catch(() => {})
     return () => {
       stopped = true
@@ -149,11 +163,15 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
   }
   const close = () => { turn.current += 1; transcribeCtl.current?.abort(); stopSpeech(); actions.closeVoice() }
   useEscape(close)
+  useCloseLayer(close)
   const submit = (text) => {
     setHeard(text)
     setPhase('thinking')
     waiting.current = reply.current.split('|')[0]
-    void actions.send(sessionId, text.trim()).catch(() => setPhase('listening'))
+    void actions.send(sessionId, text.trim()).catch((error) => {
+      setNote(error?.message || t('Message could not be sent'))
+      setPhase('listening')
+    })
   }
   const dictation = useDictation((text, final) => {
     setHeard(text)
@@ -166,16 +184,17 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     const timer = setTimeout(() => setNote(''), 2600)
     return () => clearTimeout(timer)
   }, [note])
+  const allowDeepseekAsr = roster?.prefs?.deepseekServices?.asr !== false
   useEffect(() => {
     if (!speech) return undefined
     let live = true
-    speechCatalog(speech).then(({ catalog: next, usable }) => {
+    speechCatalog(speech, { allowDeepseekAsr }).then(({ catalog: next, usable }) => {
       if (!live) return
       setCatalog(next)
       setPhase(usable ? 'listening' : 'setup')
     }, () => { if (live) setPhase('setup') })
     return () => { live = false }
-  }, [speech])
+  }, [speech, allowDeepseekAsr])
   const listen = phase === 'listening'
   useEffect(() => {
     if (speech || !listen || dictation.listening) return undefined
@@ -208,11 +227,18 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     let smooth = 0
     const detect = turnDetector()
     const limit = Math.max(1, catalog.maxDurationSeconds - 1) * 1000
-    const writeLevel = (value) => { orbRef.current?.style.setProperty('--bt-level', String(value)) }
+    let lastLevel = ''
+    const writeLevel = (value) => {
+      const next = String(value)
+      if (next === lastLevel) return
+      lastLevel = next
+      orbRef.current?.style.setProperty('--bt-level', next)
+    }
     const finish = (current) => {
       setPhase('transcribing')
       void transcribeUtterance({
         speech, catalog, capture: current,
+        allowDeepseekAsr: roster?.prefs?.deepseekServices?.asr !== false,
         isCurrent: () => turn.current === own,
         ctl: transcribeCtl,
         submit,
@@ -330,14 +356,16 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     let timer
     const tick = async () => {
       try {
-        const { catalog: next } = await speechCatalog(speech)
+        const { catalog: next } = await speechCatalog(speech, { allowDeepseekAsr })
         if (stopped) return
         setCatalog(next)
-        const step = preparationStep(next)
+        const step = preparationStep(next, { allowDeepseekAsr })
         if (step.state === 'usable') { setPhase('listening'); return }
         if (step.state === 'done') {
           setPhase('setup')
           if (step.failed) setNote(t("Couldn't prepare voice input"))
+          else if (step.reason === 'sign-in-required') setNote(t('Sign in to DeepSeek to use cloud speech recognition'))
+          else if (typeof step.reason === 'string' && step.reason !== '') setNote(hostText(step.reason))
           return
         }
         setNote(step.pct === undefined ? '' : t('Downloading the speech model… {pct}%', { pct: step.pct }))
@@ -346,8 +374,9 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     }
     timer = setTimeout(tick, 800)
     return () => { stopped = true; clearTimeout(timer) }
-  }, [phase, speech])
-  const openSetup = phase === 'setup' ? actions.voiceSetup(catalog?.selection?.providerId) : null
+  }, [phase, speech, allowDeepseekAsr])
+  const setupProviderId = selectedSpeechProvider(catalog, { allowDeepseekAsr })?.id
+  const openSetup = phase === 'setup' ? actions.voiceSetup(setupProviderId) : null
   const startSetup = () => {
     if (openSetup?.navigate) { close(); openSetup.navigate(); return }
     turn.current += 1
@@ -361,7 +390,7 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
   const caption = phase === 'speaking' ? said : heard
   const shownNote = note || dictation.note
   return h('div', { className: 'bt-pane bt-voice-pane', style: { left: paneLeft } },
-    h('div', { className: 'bt-voice-stage', role: 'dialog', 'aria-label': t('Voice chat with {name}', { name }), 'data-phase': phase === 'transcribing' ? 'thinking' : phase },
+    h(Dialog, { variant: 'stage', label: t('Voice chat with {name}', { name }), onClose: close, registerEscape: false, dismiss: 'none', className: 'bt-voice-stage', dataAttrs: { 'data-phase': phase === 'transcribing' ? 'thinking' : phase } },
       h('div', { ref: orbRef, className: 'bt-voice-orb' },
         h('span', { className: 'bt-voice-ring', 'aria-hidden': true }),
         h('span', { className: 'bt-voice-ring bt-voice-ring-2', 'aria-hidden': true }),

@@ -28,7 +28,7 @@ function* chunksOf(reply) {
 
 // A Bot's own chat part with the note writer around it. `replies` are answered in
 // order by the model stream; `info` holds resolveModelInfo per route.
-async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, retryPolicy, history, folder = false }) {
+async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, retryPolicy, history, folder = false, offRefusalOf }) {
   const requests = []
   const warnings = []
   const infos = []
@@ -52,7 +52,7 @@ async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, r
     resolveModelInfo: async (provider, model) => info[`${provider}/${model}`] ?? {},
     stream: (options) => {
       const prompt = options.messages.at(-1).content.map(block => block.text).join('')
-      requests.push({ provider: options.provider, model: options.model, reasoningEffort: options.reasoningEffort, maxTokens: options.maxTokens, prompt })
+      requests.push({ provider: options.provider, model: options.model, reasoningEffort: options.reasoningEffort, maxTokens: options.maxTokens, temperature: options.temperature, stop: options.stop, tools: options.tools, toolHistory: options.toolHistory, prompt })
       const reply = queue.shift()
       if (reply === undefined) throw new Error('no reply left for the note')
       if (reply instanceof Error) throw reply
@@ -64,7 +64,7 @@ async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, r
   const session = {
     id: 's1',
     header: { cwd: '/tmp/team' },
-    requestHeader: () => ({ config: { provider: route.provider ?? 'deepseek', model: route.model ?? 'v4', ...(route.maxTokens === undefined ? {} : { maxTokens: route.maxTokens }) }, tools: [{ name: 'message_bot' }] }),
+    requestHeader: () => ({ config: { provider: route.provider ?? 'deepseek', model: route.model ?? 'v4', ...route }, tools: [{ name: 'message_bot' }] }),
     deriveMessages: () => MESSAGES,
     toolHistory: () => [],
   }
@@ -134,6 +134,7 @@ async function switchPart({ replies, info = {}, fallback, route = {}, oldNote, r
     createSession: async () => 's2',
     desiredModel: async subject => subject.model,
     desiredEffort: async () => undefined,
+    ...(offRefusalOf === undefined ? {} : { offRefusalOf }),
     selectSessionModel: async (id, picked) => { selected.push([id, picked]) },
     applyModel: async () => {},
     applyPermission: async () => {},
@@ -182,37 +183,58 @@ test('a folder handoff capped before the Session start writes a note instead of 
   assert.doesNotMatch(run.packageText, /every message of the part was carried/)
 })
 
-test('the note asks for the lowest reasoning the model offers', async () => {
-  const off = await switchPart({ replies: [{ text: note('off-run') }], info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] } } } })
-  assert.equal(off.bot.sessionId, 's2')
-  assert.equal(off.requests[0].reasoningEffort, 'off')
-  assert.match(off.packageText, /off-run/)
+test('attempt 1 preserves the session route config for prefix cache and steps down reasoning on max-tokens retry', async () => {
+  const preserved = await switchPart({
+    replies: [{ text: note('cached-run') }],
+    route: { reasoningEffort: 'high', maxTokens: 32_000, temperature: 0.2, stop: ['END'] },
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] } } },
+  })
+  assert.equal(preserved.bot.sessionId, 's2')
+  assert.equal(preserved.requests[0].reasoningEffort, 'high')
+  assert.equal(preserved.requests[0].maxTokens, 32_000)
+  assert.equal(preserved.requests[0].temperature, 0.2)
+  assert.deepEqual(preserved.requests[0].stop, ['END'])
+  assert.match(preserved.packageText, /cached-run/)
 
-  const lowest = await switchPart({ replies: [{ text: note('lowest-run') }], info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'minimal' }, { id: 'high' }] } } } })
-  assert.equal(lowest.requests[0].reasoningEffort, 'minimal')
+  const steppedOff = await switchPart({
+    replies: [{ text: '## Goals\n- cut off', kind: 'max-tokens' }, { text: note('off-retry') }],
+    route: { reasoningEffort: 'high', maxTokens: 32_000 },
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] } } },
+  })
+  assert.equal(steppedOff.bot.sessionId, 's2')
+  assert.deepEqual(steppedOff.requests.map(request => request.reasoningEffort), ['high', 'off'])
+  assert.deepEqual(steppedOff.requests.map(request => request.maxTokens), [32_000, 16_384])
+  assert.match(steppedOff.packageText, /off-retry/)
+
+  const steppedLowest = await switchPart({
+    replies: [{ text: '## Goals\n- cut off', kind: 'max-tokens' }, { text: note('lowest-retry') }],
+    route: { reasoningEffort: 'high' },
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'minimal' }, { id: 'high' }] } } },
+  })
+  assert.deepEqual(steppedLowest.requests.map(request => request.reasoningEffort), ['high', 'minimal'])
 
   const none = await switchPart({ replies: [{ text: note('no-reasoning') }] })
   assert.equal(none.requests[0].reasoningEffort, undefined)
   assert.match(none.packageText, /no-reasoning/)
 })
 
-test('a cut-off note is asked again with a larger output budget, and the new note is what the fresh part gets', async () => {
+test('a cut-off note is asked again with a shorter prompt and lowered effort, and the new note is what the fresh part gets', async () => {
   const run = await switchPart({
     replies: [
-      { text: '## Goals\n- cut off here', kind: 'max-tokens', usage: { outputTokens: 8_192 } },
+      { text: '## Goals\n- cut off here', kind: 'max-tokens', usage: { outputTokens: 16_384 } },
       { text: note('second-attempt'), usage: { outputTokens: 900 } },
     ],
     oldNote: 'OLD NOTE FROM PART 1',
   })
   assert.equal(run.bot.sessionId, 's2', run.warnings.join(' | '))
-  assert.deepEqual(run.requests.map(request => request.maxTokens), [8_192, 16_384])
+  assert.deepEqual(run.requests.map(request => request.maxTokens), [16_384, 16_384])
   assert.match(run.requests[1].prompt, /shorter/)
   assert.match(run.packageText, /second-attempt/)
   assert.doesNotMatch(run.packageText, /OLD NOTE FROM PART 1/)
-  assert.ok(run.warnings.some(line => /cut off at the output limit \(finish max-tokens, output 8192 tokens\)/.test(line)), run.warnings.join(' | '))
+  assert.ok(run.warnings.some(line => /cut off at the output limit \(finish max-tokens, output 16384 tokens\)/.test(line)), run.warnings.join(' | '))
 })
 
-test('the larger retry budget stays inside what the route allows', async () => {
+test('the note uses the full output budget the route allows from attempt 1', async () => {
   const run = await switchPart({
     replies: [
       { text: '## Goals\n- cut off', kind: 'max-tokens' },
@@ -220,18 +242,18 @@ test('the larger retry budget stays inside what the route allows', async () => {
     ],
     route: { maxTokens: 10_000 },
   })
-  assert.deepEqual(run.requests.map(request => request.maxTokens), [8_192, 10_000])
+  assert.deepEqual(run.requests.map(request => request.maxTokens), [10_000, 10_000])
   assert.match(run.packageText, /capped/)
 })
 
-test('a note with missing sections or an empty reply still retries, and the retry gets the larger budget', async () => {
+test('a note with missing sections or an empty reply still retries with the route budget intact', async () => {
   const missing = await switchPart({
     replies: [
       { text: NOTE_SECTIONS.slice(0, 3).map(name => `## ${name}\n- x`).join('\n\n') },
       { text: note('filled-in') },
     ],
   })
-  assert.deepEqual(missing.requests.map(request => request.maxTokens), [8_192, 16_384])
+  assert.deepEqual(missing.requests.map(request => request.maxTokens), [16_384, 16_384])
   assert.match(missing.requests[1].prompt, /lacked these headings/)
   assert.match(missing.packageText, /filled-in/)
 
@@ -283,7 +305,7 @@ test('handoff note retries transient TRANSPORT failures within the provider retr
   })
   assert.equal(ok.bot.sessionId, 's2')
   assert.equal(ok.requests.length, 2)
-  assert.deepEqual(ok.requests.map(request => request.maxTokens), [8_192, 8_192])
+  assert.deepEqual(ok.requests.map(request => request.maxTokens), [16_384, 16_384])
   assert.match(ok.packageText, /after-transport/)
 
   const capped = await switchPart({
@@ -294,4 +316,256 @@ test('handoff note retries transient TRANSPORT failures within the provider retr
     retryPolicy: { mode: 'normal', maxRetries: 1, retryableCodes: ['TRANSPORT'], initialDelayMs: 1, maxDelayMs: 5, jitterRatio: 0 },
   })
   assert.equal(capped.requests.length, 2)
+})
+
+test('handoff note retries empty first response without tools/lower effort and recovers from full-prefix INVALID_REQUEST', async () => {
+  const afterEmpty = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: note('after-empty') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(afterEmpty.bot.sessionId, 's2')
+  assert.equal(afterEmpty.requests.length, 2)
+  assert.equal(afterEmpty.requests[0].reasoningEffort, 'high')
+  assert.ok(Array.isArray(afterEmpty.requests[0].tools) && afterEmpty.requests[0].tools.length > 0)
+  assert.equal(afterEmpty.requests[1].reasoningEffort, 'low')
+  assert.equal(afterEmpty.requests[1].tools, undefined)
+  assert.equal(afterEmpty.requests[1].toolHistory, undefined)
+  assert.match(afterEmpty.requests[1].prompt, /empty/i)
+  assert.match(afterEmpty.packageText, /after-empty/)
+
+  const afterShape = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'toolHistory rejected by custom provider' } },
+      { text: note('after-shape-fallback') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(afterShape.bot.sessionId, 's2')
+  assert.equal(afterShape.requests.length, 2)
+  assert.ok(Array.isArray(afterShape.requests[0].tools) && afterShape.requests[0].tools.length > 0)
+  // A rejected request must not re-ask 'off': config-declared support is not verified
+  // wire behavior, so the compacted retry steps down to the first positive level (#4057).
+  assert.equal(afterShape.requests[1].reasoningEffort, 'high')
+  assert.equal(afterShape.requests[1].tools, undefined)
+  assert.equal(afterShape.requests[1].toolHistory, undefined)
+  assert.doesNotMatch(afterShape.requests[1].prompt, /cut off at the output limit/i)
+  assert.match(afterShape.packageText, /after-shape-fallback/)
+
+  // A 400 with a non-shape error code (e.g. AUTH) must not trigger a wasted shape retry.
+  const auth400 = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'AUTH', status: 400, message: 'invalid api key' } },
+      { text: note('should-not-retry') },
+    ],
+    oldNote: note('earlier'),
+  })
+  assert.equal(auth400.requests.length, 1)
+
+  const fencedNote = '```markdown\n' + NOTE_SECTIONS.map((name, i) => `## ${i + 1}. **${name}** (说明)\n- fenced-${i}`).join('\n\n') + '\n```'
+  const fromFenced = await switchPart({ replies: [{ text: fencedNote }] })
+  assert.equal(fromFenced.bot.sessionId, 's2')
+  assert.equal(fromFenced.requests.length, 1)
+  assert.match(fromFenced.packageText, /fenced-0/)
+})
+
+test('#4057: a shape-rejected full-prefix note never asks for the unverifiable off level again', async () => {
+  // claude-opus-5-5-style route: the model declares off + positive levels, attempt 1
+  // keeps the user's prefix verbatim (effort 'high' here), the gateway rejects it, and
+  // the compacted retry must step the effort DOWN past 'off' to a positive level —
+  // re-asking 'off' would fail byte-for-byte the same way.
+  const downgraded = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' } },
+      { text: note('positive-effort-retry') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(downgraded.bot.sessionId, 's2')
+  assert.equal(downgraded.requests.length, 2)
+  assert.equal(downgraded.requests[0].reasoningEffort, 'high')
+  assert.equal(downgraded.requests[1].reasoningEffort, 'low', 'the retry skips the unverifiable off level')
+  assert.match(downgraded.packageText, /positive-effort-retry/)
+
+  // A route whose only positive level is off-adjacent still degrades rather than repeat.
+  const onlyHigh = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'requires adaptive thinking' } },
+      { text: note('high-only') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(onlyHigh.requests[1].reasoningEffort, 'high')
+  assert.match(onlyHigh.packageText, /high-only/)
+
+  // When the model offers no positive level at all, the retry drops the explicit effort
+  // rather than sending off again.
+  const offOnly = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'requires adaptive thinking' } },
+      { text: note('no-explicit-effort') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(offOnly.requests[1].reasoningEffort, undefined)
+  assert.match(offOnly.packageText, /no-explicit-effort/)
+
+  // A size failure is not effort-driven: 'off' stays the cheapest retry there.
+  const sized = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' } },
+      { text: note('still-off') },
+    ],
+    info: { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } },
+    route: { reasoningEffort: 'high' },
+  })
+  assert.equal(sized.requests[1].reasoningEffort, 'off')
+  assert.match(sized.packageText, /still-off/)
+})
+
+test('#4057 review: the confirmed-off recovery fires once outside the attempt budget, and only on switch-accusing evidence', async () => {
+  const refusal = { code: 'INVALID_REQUEST', status: 400, message: 'custom/m requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const info = { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } }
+  const route = { reasoningEffort: 'high' }
+
+  // The chain degrades first (an empty first answer drops tools and lowers effort,
+  // asking 'off'), and the refusal of 'off' lands on the LAST attempt — the shared
+  // compact retry cannot fire, yet the note is still owed its positive-level answer:
+  // the confirmed-off recovery costs no attempt (#4057 review).
+  const lastAttempt = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: refusal },
+      { text: note('recovered-positive') },
+    ],
+    info,
+    route,
+  })
+  assert.deepEqual(lastAttempt.requests.map(request => request.reasoningEffort), ['high', 'off', 'low'], 'the recovery retries once at a positive level past the budget')
+  assert.match(lastAttempt.packageText, /recovered-positive/)
+
+  // The same independence holds for a 413 retry: the size retry never skips 'off'
+  // (a size failure proves nothing about the level), so when THAT ask is refused for
+  // its thinking switch, the recovery still fires — independent of the size retry
+  // already spent.
+  const afterSize = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' } },
+      { text: '', kind: 'error', failure: refusal },
+      { text: note('recovered-after-size') },
+    ],
+    info,
+    route,
+  })
+  assert.deepEqual(afterSize.requests.map(request => request.reasoningEffort), ['high', 'off', 'low'], 'the off recovery does not spend or depend on the size retry')
+  assert.match(afterSize.packageText, /recovered-after-size/)
+
+  // A refusal that accuses nothing request-level — a bare bad-request shape — is the
+  // ask's own problem, not the level's: no recovery fires, and the note fails
+  // honestly after the attempts the budget allows.
+  const broad = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, message: 'request body malformed' } },
+      { text: note('never-asked') },
+    ],
+    info,
+    route,
+    oldNote: note('earlier'),
+  })
+  assert.deepEqual(broad.requests.map(request => request.reasoningEffort), ['high', 'off'], 'a bare 400 on the off ask earns no positive retry')
+  assert.equal(broad.requests.length, 2)
+})
+
+test('#4057 review P1-3: attempt-1 offRejection keeps full NOTE_ATTEMPTS budget, preserves structured failure fields, and honors offRefusalOf', async () => {
+  const refusal = { code: 'INVALID_REQUEST', status: 400, message: 'custom/m requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort' }
+  const info = { 'deepseek/v4': { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] }, defaultMaxTokens: 16_384, context: { contextWindow: 128_000 } } }
+
+  // 1. Attempt 1 carries 'off', fails with offRejection -> retries at 'low' without consuming NOTE_ATTEMPTS.
+  //    Then THAT 'low' ask returns empty (attempt 1) -> STILL has attempt 2 to retry and succeed!
+  const attempt1OffThenEmpty = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: refusal },
+      { text: '', kind: 'stop' },
+      { text: note('attempt1-off-budget-preserved') },
+    ],
+    info,
+    route: { reasoningEffort: 'off' },
+    oldNote: note('stale'),
+  })
+  assert.deepEqual(
+    attempt1OffThenEmpty.requests.map(r => r.reasoningEffort),
+    ['off', 'low', 'low'],
+    'attempt-1 offRejection must not spend NOTE_ATTEMPTS budget needed for content retry',
+  )
+  assert.match(attempt1OffThenEmpty.packageText, /attempt1-off-budget-preserved/)
+
+  // 2. Attempt 1 carries 'off', fails with offRejection -> retries at 'low' (attempt 1) ->
+  //    hits 413 sizeFailure -> STILL has attempt 2 to compact & retry and succeed!
+  const attempt1OffThenSize = await switchPart({
+    replies: [
+      { text: '', kind: 'error', failure: refusal },
+      { text: '', kind: 'error', failure: { code: 'REQUEST_TOO_LARGE', status: 413, message: 'request entity too large' } },
+      { text: note('attempt1-off-then-size') },
+    ],
+    info,
+    route: { reasoningEffort: 'off' },
+    oldNote: note('stale'),
+  })
+  assert.deepEqual(
+    attempt1OffThenSize.requests.map(r => r.reasoningEffort),
+    ['off', 'low', 'low'],
+    'attempt-1 offRejection must not spend the size retry budget',
+  )
+  assert.match(attempt1OffThenSize.packageText, /attempt1-off-then-size/)
+
+  // 3. noteThrough preserves structured failure fields (param / pointer / error / cause / details):
+  //    - positive evidence via param: "thinking" even when message is generic
+  const structuredPositive = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, param: 'thinking', message: 'unsupported parameter value' } },
+      { text: note('structured-param-recovered') },
+    ],
+    info,
+    route: { reasoningEffort: 'high' },
+    oldNote: note('stale'),
+  })
+  assert.deepEqual(structuredPositive.requests.map(r => r.reasoningEffort), ['high', 'off', 'low'])
+  assert.match(structuredPositive.packageText, /structured-param-recovered/)
+
+  //    - exclusion evidence via pointer: "/messages/0/content/0" must survive wrapping so
+  //      "invalid thinking block" is NOT misclassified as an off refusal
+  const structuredExcluded = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: '', kind: 'error', failure: { code: 'INVALID_REQUEST', status: 400, pointer: '/messages/0/content/0', message: 'invalid thinking block' } },
+      { text: note('must-not-retry-excluded') },
+    ],
+    info,
+    route: { reasoningEffort: 'high' },
+    oldNote: note('earlier'),
+  })
+  assert.deepEqual(structuredExcluded.requests.map(r => r.reasoningEffort), ['high', 'off'], 'preserved pointer exclusion must prevent false off-recovery')
+  assert.equal(structuredExcluded.requests.length, 2)
+
+  // 4. notePlan checks rt.offRefusalOf: known off-refusing route skips doomed 'off' first hop directly.
+  const knownRefused = await switchPart({
+    replies: [
+      { text: '', kind: 'stop' },
+      { text: note('skipped-doomed-off') },
+    ],
+    info,
+    route: { reasoningEffort: 'high' },
+    offRefusalOf: (provider, model) => (provider === 'deepseek' && model === 'v4' ? { at: 1, adaptive: true, fingerprint: null } : undefined),
+  })
+  assert.deepEqual(knownRefused.requests.map(r => r.reasoningEffort), ['high', 'low'], 'notePlan must skip doomed off hop when route refusal is already known')
+  assert.match(knownRefused.packageText, /skipped-doomed-off/)
 })

@@ -1,9 +1,18 @@
 import { deviceIdFor, randomToken } from './keys.ts'
 
+export const BINARY_RPC_FEATURE = 'binary-rpc'
+
 /** What each side tells the other inside the encrypted handshake. */
 export interface HandshakeHello {
   name?: string
   pairingCode?: string
+  features?: string[]
+}
+
+export interface PushSubscription {
+  kind: 'unifiedpush'
+  endpoint: string
+  updatedAt: number
 }
 
 export interface PairedDevice {
@@ -12,6 +21,7 @@ export interface PairedDevice {
   name: string
   pairedAt: number
   kind?: 'phone' | 'browser'
+  push?: PushSubscription
 }
 
 /** What the computer's pairing QR code carries to the phone. */
@@ -39,7 +49,7 @@ export function decodeHandshakeHello(data: Uint8Array): HandshakeHello {
 
 function checkHello(value: unknown): HandshakeHello {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('The handshake hello is invalid.')
-  const { name, pairingCode } = value as Record<string, unknown>
+  const { name, pairingCode, features } = value as Record<string, unknown>
   const hello: HandshakeHello = {}
   if (name !== undefined) {
     if (typeof name !== 'string' || name.length > MAX_NAME) throw new Error('The device name is invalid.')
@@ -50,6 +60,12 @@ function checkHello(value: unknown): HandshakeHello {
       throw new Error('The pairing code is invalid.')
     }
     hello.pairingCode = pairingCode
+  }
+  if (features !== undefined) {
+    if (!Array.isArray(features) || features.length > 16 || !features.every(item => typeof item === 'string' && item.length > 0 && item.length <= 32)) {
+      throw new Error('The handshake features are invalid.')
+    }
+    hello.features = features
   }
   return hello
 }
@@ -111,12 +127,36 @@ export class DeviceRegistry {
   private readonly now: () => number
 
   constructor(devices: PairedDevice[] = [], onChange?: (devices: PairedDevice[]) => void, now: () => number = Date.now) {
-    for (const device of devices) this.devices.set(device.deviceId, { ...device, kind: device.kind === 'browser' ? 'browser' : 'phone' })
+    for (const device of devices) {
+      this.devices.set(device.deviceId, {
+        ...device,
+        kind: device.kind === 'browser' ? 'browser' : 'phone',
+        ...(device.push !== undefined ? { push: { ...device.push } } : {}),
+      })
+    }
     this.onChange = onChange
     this.now = now
   }
 
-  list(): PairedDevice[] { return [...this.devices.values()].map(device => ({ ...device })) }
+  list(): PairedDevice[] {
+    return [...this.devices.values()].map(device => ({
+      ...device,
+      ...(device.push !== undefined ? { push: { ...device.push } } : {}),
+    }))
+  }
+
+  setPush(deviceId: string, push: PushSubscription | undefined): boolean {
+    const device = this.devices.get(deviceId)
+    if (device === undefined || device.kind !== 'phone') return false
+    if (push === undefined) {
+      if (device.push === undefined) return true
+      delete device.push
+    } else {
+      device.push = { ...push }
+    }
+    this.onChange?.(this.list())
+    return true
+  }
 
   openPairing(ttlMs = 5 * 60_000): { code: string; browserCode: string; expiresAt: number } {
     this.pairing = { code: randomToken(18), browserCode: randomToken(18), expiresAt: this.now() + ttlMs, misses: 0 }
