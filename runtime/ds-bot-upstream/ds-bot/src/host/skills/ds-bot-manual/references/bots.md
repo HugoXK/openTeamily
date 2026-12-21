@@ -1,12 +1,14 @@
 # Bots, roles and characters
 
-A Bot is a long-lived identity with its own chat, instructions, model, working folder and memory. The **Label** is a short description under its name. It does not grant permissions. **Main Bot** is an administrative right, not just a label.
+A Bot is a long-lived identity with its own saved profile: instructions, model, thinking level, working folder and permissions, plus its own chat and memory. This is not a separate DSH installation profile. The **Label** is a short description under its name. It does not grant permissions. **Main Bot** is an administrative right, not just a label.
 
 ## Where and how
 
 Open **Settings → Bots** and select a Bot. **Profile** contains **Name** and **Label**. **Instructions** define its work. **Working folder → Folder** sets where file tools and commands start. The avatar editor offers **Bot**, **Upload** and **Library**; **Reset** restores the default character.
 
-Call `list_bots` to inspect the team. Call `update_bot` without bot to change yourself. Supported fields include name, role, instructions, color, avatar, model, effort and work_dir. Instructions replace the old text; preserve rules the user still wants. Use an absolute working folder, such as /opt/projects/site. An empty work_dir returns to the team workspace. A folder change can need user approval.
+The same name and avatar controls apply to Chief, the initial Main Bot. Editing them does not change its Main Bot rights.
+
+Call `list_bots` to inspect the team. For a Main Bot, an unfiltered list also ends with Sidebar sections: every section's name, exact id and total entry count, including entries the sidebar hides. Empty sections are valid and stay until someone removes them. Call `update_bot` without bot to change yourself. Supported fields include name, role, instructions, color, avatar, model, effort and work_dir. Instructions replace the old text; preserve rules the user still wants. Use an absolute working folder, such as /opt/projects/site. An empty work_dir returns to the team workspace. A folder change can need user approval.
 
 Only a Main Bot can call `create_bot` or change another Bot with `update_bot`. Check for duplicates first. Do not invent a model preference: pass model or effort when the user names one. Only the user deletes a Bot or changes Main Bot status. There can be several Main Bots.
 
